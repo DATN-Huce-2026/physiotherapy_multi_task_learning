@@ -1,9 +1,14 @@
 {
-  "_ghi_chu": "Mô tả Error1/2/3 của RTK và ELK theo tài liệu mapping error cho keraal.docx. Tài liệu chưa có ánh xạ CTK nên giữ mô tả chung cho CTK.",
+  "_ghi_chu": "Mô tả Error1/2/3 của KERAAL (CTK, ELK, RTK) và IntelliRehabDS (SFL, SFR, SAL, SAR, SFE theo Phương pháp 2).",
   "exercise_names": {
     "CTK": "CTK - Che mặt (Cache-tête)",
     "ELK": "ELK - Kéo giãn bên (Étirement latéral)",
-    "RTK": "RTK - Xoay thân (Rotation du tronc)"
+    "RTK": "RTK - Xoay thân (Rotation du tronc)",
+    "SFL": "SFL - Gập nâng vai trái ra trước (Shoulder Flexion Left)",
+    "SFR": "SFR - Gập nâng vai phải ra trước (Shoulder Flexion Right)",
+    "SAL": "SAL - Dang vai trái sang ngang (Shoulder Abduction Left)",
+    "SAR": "SAR - Dang vai phải sang ngang (Shoulder Abduction Right)",
+    "SFE": "SFE - Đan hai tay nâng lên cao (Shoulder Forward Elevation)"
   },
   "errors": {
     "CTK": {
@@ -22,6 +27,36 @@
       "Error1": "Hai tay nâng chưa đủ cao",
       "Error2": "Mức xoay thân chưa đủ",
       "Error3": "Thân bị nghiêng sang bên",
+      "Other": "Lỗi khác"
+    },
+    "SFL": {
+      "Error1": "Biên độ nâng vai trái ra trước chưa đủ cao",
+      "Error2": "Thân mình bị nghiêng hoặc ngửa bù trừ khi nâng tay",
+      "Error3": "Khuỷu tay trái gập quá mức hoặc tay phải không giữ yên",
+      "Other": "Lỗi khác"
+    },
+    "SFR": {
+      "Error1": "Biên độ nâng vai phải ra trước chưa đủ cao",
+      "Error2": "Thân mình bị nghiêng hoặc ngửa bù trừ khi nâng tay",
+      "Error3": "Khuỷu tay phải gập quá mức hoặc tay trái không giữ yên",
+      "Other": "Lỗi khác"
+    },
+    "SAL": {
+      "Error1": "Biên độ dang vai trái sang ngang chưa đủ cao",
+      "Error2": "Thân mình bị nghiêng sang bên bù trừ khi dang tay",
+      "Error3": "Khuỷu tay trái không duỗi thẳng hoặc tay phải di chuyển",
+      "Other": "Lỗi khác"
+    },
+    "SAR": {
+      "Error1": "Biên độ dang vai phải sang ngang chưa đủ cao",
+      "Error2": "Thân mình bị nghiêng sang bên bù trừ khi dang tay",
+      "Error3": "Khuỷu tay phải không duỗi thẳng hoặc tay trái di chuyển",
+      "Other": "Lỗi khác"
+    },
+    "SFE": {
+      "Error1": "Hai tay nâng qua đầu chưa đạt biên độ yêu cầu",
+      "Error2": "Lưng bị ưỡn hoặc thân nghiêng bù trừ khi nâng hai tay",
+      "Error3": "Hai tay nâng không đều hoặc khuỷu tay gập quá mức",
       "Other": "Lỗi khác"
     }
   }

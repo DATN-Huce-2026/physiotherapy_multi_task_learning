@@ -19,6 +19,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from rehab_mtl.datasets.intelli_rehab_dataset import IntelliRehabMTLDataset  # noqa: E402
 from rehab_mtl.datasets.keraal_dataset import KeraalMTLDataset, collate_keraal_mtl  # noqa: E402
 from rehab_mtl.datasets.kimore_dataset import KimoreMTLDataset  # noqa: E402
 from rehab_mtl.datasets.label_maps import TASK_MAPPINGS  # noqa: E402
@@ -74,13 +75,16 @@ def _parse_task_weights(arg_string: str | None) -> dict[str, float]:
 
 
 def compute_keraal_class_weights(
-    train_dataset: KeraalMTLDataset,
+    train_datasets: KeraalMTLDataset | list[Any] | tuple[Any, ...],
     max_weight: float = 2.5,
 ) -> dict[str, torch.Tensor]:
-    """Compute balanced class weights for classification tasks from KERAAL train split."""
-    task_mappings = getattr(train_dataset, "task_mappings", TASK_MAPPINGS)
-    target_rows = getattr(train_dataset, "target_rows", {})
-    sample_ids = getattr(train_dataset, "sample_ids", [])
+    """Compute balanced class weights for classification tasks across KERAAL and IntelliRehabDS train splits."""
+    datasets = (
+        list(train_datasets)
+        if isinstance(train_datasets, (list, tuple))
+        else [train_datasets]
+    )
+    task_mappings = getattr(datasets[0], "task_mappings", TASK_MAPPINGS)
 
     computed: dict[str, torch.Tensor] = {}
     for task_name, mapping in task_mappings.items():
@@ -88,12 +92,15 @@ def compute_keraal_class_weights(
             continue
         num_classes = len(mapping)
         counts: Counter[int] = Counter()
-        for sid in sample_ids:
-            row = target_rows.get(sid, {})
-            if row.get(f"{task_name}_mask") == "true":
-                raw_val = row.get(f"{task_name}_target")
-                if raw_val in mapping:
-                    counts[mapping[raw_val]] += 1
+        for ds in datasets:
+            target_rows = getattr(ds, "target_rows", {})
+            sample_ids = getattr(ds, "sample_ids", [])
+            for sid in sample_ids:
+                row = target_rows.get(sid, {})
+                if row.get(f"{task_name}_mask") == "true":
+                    raw_val = row.get(f"{task_name}_target")
+                    if raw_val in mapping:
+                        counts[mapping[raw_val]] += 1
         total_samples = sum(counts.values())
         if total_samples == 0:
             continue
@@ -121,7 +128,7 @@ def compute_keraal_class_weights(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Joint multi-task training on KERAAL (error assessment) and KiMoRe (quality scoring)."
+        description="Joint multi-task training on KERAAL, KiMoRe, and IntelliRehabDS."
     )
     # KERAAL paths
     parser.add_argument(
@@ -193,6 +200,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=PROJECT_ROOT / "data" / "kimore" / "kimore_subject_split_preview.csv",
         help="Path to kimore_subject_split_preview.csv",
+    )
+
+    # IntelliRehabDS paths
+    parser.add_argument(
+        "--irds-root",
+        type=Path,
+        default=Path(r"D:\DATN\IntelliRehabDS"),
+        help="Root directory of IntelliRehabDS dataset",
+    )
+    parser.add_argument(
+        "--irds-manifest",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "IntelliRehabDS" / "intelli_rehab_manifest.csv",
+        help="Path to intelli_rehab_manifest.csv",
+    )
+    parser.add_argument(
+        "--irds-targets",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "IntelliRehabDS" / "intelli_rehab_targets_preview.csv",
+        help="Path to intelli_rehab_targets_preview.csv",
+    )
+    parser.add_argument(
+        "--irds-splits",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "IntelliRehabDS" / "intelli_rehab_subject_split_preview.csv",
+        help="Path to intelli_rehab_subject_split_preview.csv",
+    )
+    parser.add_argument(
+        "--irds-exercises",
+        nargs="+",
+        default=["SFL", "SFR", "SAL", "SAR", "SFE"],
+        choices=["SFL", "SFR", "SAL", "SAR", "SFE"],
+        help="IntelliRehabDS exercise codes to keep (default: SFL SFR SAL SAR SFE)",
+    )
+    parser.add_argument(
+        "--no-irds",
+        action="store_true",
+        help="Disable IntelliRehabDS dataset and train only on KERAAL + KiMoRe",
     )
 
     # Training parameters
@@ -317,7 +362,7 @@ def main() -> int:
     task_weights = _parse_task_weights(args.task_weights)
 
     print("=" * 70)
-    print("  JOINT MULTI-TASK LEARNING: KERAAL + KIMORE (SUBJECT-DISJOINT)")
+    print("  JOINT MULTI-TASK LEARNING: KERAAL + KIMORE + INTELLIREHABDS")
     # Auto-detect nested folder structures (common when unzipping on Colab/Linux)
     keraal_root = args.keraal_root
     if not (keraal_root / "group1A").is_dir() and not (keraal_root / "group3").is_dir():
@@ -335,11 +380,31 @@ def main() -> int:
                 kimore_root = candidate
                 break
 
+    irds_root = args.irds_root
+    if not (irds_root / "SkeletonData").is_dir() and not (irds_root / "Simplified").is_dir():
+        for candidate in [irds_root / irds_root.name, irds_root / "IntelliRehabDS", irds_root / "intellirehabds"]:
+            if (candidate / "SkeletonData").is_dir() or (candidate / "Simplified").is_dir():
+                print(f"[INFO] Auto-detected nested IntelliRehabDS root: {candidate}")
+                irds_root = candidate
+                break
+
+    use_irds = (
+        not args.no_irds
+        and irds_root.is_dir()
+        and args.irds_manifest.is_file()
+        and args.irds_targets.is_file()
+        and args.irds_splits.is_file()
+    )
+
     print("=" * 70)
     print(f"Device:           {device}")
     print(f"KERAAL Root:      {keraal_root}")
     print(f"KERAAL Exercises: {', '.join(args.keraal_exercises)} (Source: {args.keraal_skeleton_source})")
     print(f"KiMoRe Root:      {kimore_root}")
+    if use_irds:
+        print(f"IRDS Root:        {irds_root} (Exercises: {', '.join(args.irds_exercises)})")
+    else:
+        print("IRDS Dataset:     DISABLED or not found")
     print(f"Epochs:           {args.epochs} | Batch size: {args.batch_size} | Initial LR: {args.lr}")
     print(f"Pooling Strategy: {args.pooling.upper()} (Masked Global Average Pooling)")
     print(f"Augmentation:     {'ENABLED' if args.augment else 'DISABLED'}")
@@ -422,15 +487,71 @@ def main() -> int:
         target_length=target_length,
     )
 
+    train_parts: list[Any] = [keraal_train, kimore_train]
+    val_parts: list[Any] = [keraal_val, kimore_val]
+    test_parts: list[Any] = [keraal_test, kimore_test]
+    cls_train_datasets: list[Any] = [keraal_train]
+
+    irds_counts = (0, 0, 0)
+    if use_irds:
+        print("--> Loading IntelliRehabDS Datasets (Method 2)...")
+        irds_train = IntelliRehabMTLDataset(
+            irds_root,
+            split="train",
+            manifest_path=args.irds_manifest,
+            targets_path=args.irds_targets,
+            split_path=args.irds_splits,
+            preload=args.preload,
+            use_angles=use_angles,
+            target_length=target_length,
+            allowed_exercises=args.irds_exercises,
+        )
+        irds_val = IntelliRehabMTLDataset(
+            irds_root,
+            split="validation",
+            manifest_path=args.irds_manifest,
+            targets_path=args.irds_targets,
+            split_path=args.irds_splits,
+            preload=args.preload,
+            use_angles=use_angles,
+            target_length=target_length,
+            allowed_exercises=args.irds_exercises,
+        )
+        irds_test = IntelliRehabMTLDataset(
+            irds_root,
+            split="test",
+            manifest_path=args.irds_manifest,
+            targets_path=args.irds_targets,
+            split_path=args.irds_splits,
+            preload=args.preload,
+            use_angles=use_angles,
+            target_length=target_length,
+            allowed_exercises=args.irds_exercises,
+        )
+        train_parts.append(irds_train)
+        val_parts.append(irds_val)
+        test_parts.append(irds_test)
+        cls_train_datasets.append(irds_train)
+        irds_counts = (len(irds_train), len(irds_val), len(irds_test))
+
     # 2. Concatenate Datasets
-    combined_train = ConcatDataset([keraal_train, kimore_train])
-    combined_val = ConcatDataset([keraal_val, kimore_val])
-    combined_test = ConcatDataset([keraal_test, kimore_test])
+    combined_train = ConcatDataset(train_parts)
+    combined_val = ConcatDataset(val_parts)
+    combined_test = ConcatDataset(test_parts)
 
     print("\n--> Dataset Inventory (Subject-Disjoint):")
-    print(f"    * TRAIN : KERAAL={len(keraal_train):3} + KiMoRe={len(kimore_train):3} => Total={len(combined_train):4} clips")
-    print(f"    * VAL   : KERAAL={len(keraal_val):3} + KiMoRe={len(kimore_val):3} => Total={len(combined_val):4} clips")
-    print(f"    * TEST  : KERAAL={len(keraal_test):3} + KiMoRe={len(kimore_test):3} => Total={len(combined_test):4} clips")
+    print(
+        f"    * TRAIN : KERAAL={len(keraal_train):3} + KiMoRe={len(kimore_train):3} + "
+        f"IRDS={irds_counts[0]:4} => Total={len(combined_train):4} clips"
+    )
+    print(
+        f"    * VAL   : KERAAL={len(keraal_val):3} + KiMoRe={len(kimore_val):3} + "
+        f"IRDS={irds_counts[1]:4} => Total={len(combined_val):4} clips"
+    )
+    print(
+        f"    * TEST  : KERAAL={len(keraal_test):3} + KiMoRe={len(kimore_test):3} + "
+        f"IRDS={irds_counts[2]:4} => Total={len(combined_test):4} clips"
+    )
     print(f"    * Features: {effective_input_dim} dims | Length: {target_length} frames")
 
     train_loader = DataLoader(
@@ -452,10 +573,10 @@ def main() -> int:
         collate_fn=collate_keraal_mtl,
     )
 
-    # Class weights for KERAAL classification tasks
+    # Class weights for KERAAL + IntelliRehabDS classification tasks
     class_weights = None
     if args.use_class_weights:
-        class_weights = compute_keraal_class_weights(keraal_train)
+        class_weights = compute_keraal_class_weights(cls_train_datasets)
 
     # 3. Model & Optimizer
     # [CHỈNH SỬA / BỔ SUNG]: Khởi tạo model với input_dim=12 cho 12 góc lâm sàng
@@ -464,9 +585,17 @@ def main() -> int:
         pooling=args.pooling,
     ).to(device)
     if args.init_checkpoint is not None:
-        ckpt = torch.load(args.init_checkpoint, map_location=device)
+        ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
         state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
-        model.load_state_dict(state_dict)
+        current_state = model.state_dict()
+        for k, v in state_dict.items():
+            if k in current_state:
+                if current_state[k].shape == v.shape:
+                    current_state[k] = v
+                elif k.startswith("heads.") and v.shape[0] < current_state[k].shape[0]:
+                    # Copy overlapping classes (e.g. CTK, ELK, RTK from a 3-class checkpoint into an 8-class head)
+                    current_state[k][: v.shape[0]] = v
+        model.load_state_dict(current_state)
         print(f"[INFO] Loaded initial weights from: {args.init_checkpoint}")
     optimizer = torch.optim.AdamW(
         model.parameters(),

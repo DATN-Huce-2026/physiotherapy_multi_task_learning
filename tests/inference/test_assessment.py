@@ -7,7 +7,7 @@ from rehab_mtl.inference.assessment import TASK_LABELS, assess
 
 def probabilities(**overrides):
     base = {
-        "exercise": [0.9, 0.05, 0.05],
+        "exercise": [0.9, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
         "exercise_error_class": [0.7, 0.1, 0.1, 0.1],
         "global_evaluation": [0.7, 0.2, 0.05, 0.05],
         "error_type": [0.6, 0.1, 0.1, 0.1, 0.1],
@@ -20,7 +20,10 @@ def probabilities(**overrides):
 
 class TestAssess(unittest.TestCase):
     def test_thu_tu_nhan_lay_tu_label_maps(self):
-        self.assertEqual(TASK_LABELS["exercise"], ("CTK", "ELK", "RTK"))
+        self.assertEqual(
+            TASK_LABELS["exercise"],
+            ("CTK", "ELK", "RTK", "SFL", "SFR", "SAL", "SAR", "SFE"),
+        )
         self.assertEqual(TASK_LABELS["global_evaluation"][0], "Correct")
         self.assertEqual(TASK_LABELS["error_type"][0], "none")
 
@@ -169,7 +172,10 @@ class TestAssess(unittest.TestCase):
         self.assertIn("tay trái", error["message"])
 
     def test_tra_ve_sai_khi_du_doan_khac_bai_da_chon(self):
-        result = assess(probabilities(exercise=[0.1, 0.8, 0.1]), expected_exercise="CTK")
+        result = assess(
+            probabilities(exercise=[0.1, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            expected_exercise="CTK",
+        )
         self.assertEqual(result["exercise"], "ELK")
         self.assertEqual(result["verdict"], "SAI")
         self.assertIs(result["passed"], False)
@@ -182,7 +188,10 @@ class TestAssess(unittest.TestCase):
         self.assertTrue(any("CTK" in warning for warning in result["warnings"]))
 
     def test_canh_bao_sai_khi_do_tin_cay_bai_tap_thap(self):
-        result = assess(probabilities(exercise=[0.4, 0.35, 0.25]), expected_exercise="CTK")
+        result = assess(
+            probabilities(exercise=[0.4, 0.35, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            expected_exercise="CTK",
+        )
         self.assertEqual(result["verdict"], "SAI")
         self.assertIs(result["passed"], False)
         self.assertEqual(result["score"], 0.0)
@@ -191,6 +200,26 @@ class TestAssess(unittest.TestCase):
         self.assertIsNotNone(result["error"])
         self.assertEqual(result["error"]["error_type"], "UnknownExercise")
         self.assertTrue(any("không khớp" in warning for warning in result["warnings"]))
+
+    def test_cham_bai_tap_intelli_rehab_theo_phuong_phap_2(self):
+        result = assess(
+            probabilities(
+                exercise=[0.01, 0.01, 0.01, 0.88, 0.03, 0.02, 0.02, 0.02],  # SFL
+                exercise_error_class=[0.1, 0.7, 0.1, 0.1],  # Error1
+                global_evaluation=[0.1, 0.75, 0.1, 0.05],  # Incorrect
+                error_type=[0.1, 0.7, 0.1, 0.05, 0.05],  # Error1
+                severity=[0.2, 0.8],  # LargeError
+                body_part=[0.05, 0.05, 0.1, 0.8],  # LeftArm
+            ),
+            quality=0.40,
+            expected_exercise="SFL",
+        )
+        self.assertEqual(result["exercise"], "SFL")
+        self.assertEqual(result["verdict"], "SAI")
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["error"]["error_type"], "Error1")
+        self.assertEqual(result["error"]["body_part"], "LeftArm")
+        self.assertIn("vai trái", result["error"]["description"])
 
 
 if __name__ == "__main__":

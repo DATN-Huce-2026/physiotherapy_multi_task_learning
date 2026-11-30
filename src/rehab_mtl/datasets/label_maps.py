@@ -9,6 +9,20 @@ EXERCISE_TO_ID = {
     "CTK": 0,  # Cache-tête / Hands to head (Gập tay che mặt/chạm đầu - vận động hai tay)
     "ELK": 1,  # Étirement latéral / Lateral trunk tilt (Nghiêng thân mình / kéo giãn bên)
     "RTK": 2,  # Rotation du tronc / Trunk rotation (Xoay thân mình)
+    "SFL": 3,  # Shoulder Flexion Left (Gập/nâng vai trái ra trước - IRDS Gesture 3)
+    "SFR": 4,  # Shoulder Flexion Right (Gập/nâng vai phải ra trước - IRDS Gesture 2)
+    "SAL": 5,  # Shoulder Abduction Left (Dang vai trái sang ngang - IRDS Gesture 5)
+    "SAR": 6,  # Shoulder Abduction Right (Dang vai phải sang ngang - IRDS Gesture 4)
+    "SFE": 7,  # Shoulder Forward Elevation (Đan hai tay nâng thẳng lên cao - IRDS Gesture 6)
+}
+
+# Ánh xạ mã GestureLabel trong tên file IntelliRehabDS (2..6) sang mã bài tập chuẩn giải phẫu Kinect
+IRDS_GESTURE_TO_EXERCISE = {
+    "2": "SFR",  # Khớp vận động chính trong Kinect 3D: ShoulderRight / ElbowRight
+    "3": "SFL",  # Khớp vận động chính trong Kinect 3D: ShoulderLeft / ElbowLeft
+    "4": "SAR",  # Khớp vận động chính trong Kinect 3D: ShoulderRight / ElbowRight (dang ngang)
+    "5": "SAL",  # Khớp vận động chính trong Kinect 3D: ShoulderLeft / ElbowLeft (dang ngang)
+    "6": "SFE",  # Khớp vận động chính trong Kinect 3D: Cả hai tay (BothArms) nâng lên đầu
 }
 
 # ==============================================================================

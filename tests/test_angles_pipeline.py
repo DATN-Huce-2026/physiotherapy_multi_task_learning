@@ -106,7 +106,7 @@ class TestAnglesPipeline(unittest.TestCase):
         outputs = model(x, lengths)
         self.assertIn("exercise", outputs)
         self.assertIn("quality", outputs)
-        self.assertEqual(outputs["exercise"].shape, (batch_size, 3))
+        self.assertEqual(outputs["exercise"].shape, (batch_size, 8))
         self.assertEqual(outputs["quality"].shape, (batch_size,))
 
     def test_collate_fn_with_angles(self):
@@ -273,6 +273,103 @@ class TestAnglesPipeline(unittest.TestCase):
             )
             self.assertEqual(len(ds_filtered), 1)
             self.assertEqual(ds_filtered[0]["exercise_code"], "ELK")
+
+    def test_intelli_rehab_loader_and_dataset(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from rehab_mtl.datasets.intelli_rehab import load_intelli_rehab_xyz
+        from rehab_mtl.datasets.intelli_rehab_dataset import IntelliRehabMTLDataset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            simp_dir = root / "SkeletonData" / "Simplified"
+            simp_dir.mkdir(parents=True)
+
+            line_75 = ",".join("0.15" for _ in range(75))
+            skel_file = simp_dir / "101_18_2_1_1_stand.txt"
+            skel_file.write_text(f"{line_75}\n{line_75}\n{line_75}\n", encoding="utf-8")
+
+            xyz = load_intelli_rehab_xyz(skel_file)
+            self.assertEqual(len(xyz), 3)
+            self.assertEqual(len(xyz[0]), 25)
+            self.assertEqual(len(xyz[0][0]), 3)
+
+            manifest_path = root / "intelli_rehab_manifest.csv"
+            targets_path = root / "intelli_rehab_targets_preview.csv"
+            splits_path = root / "intelli_rehab_subject_split_preview.csv"
+
+            with manifest_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=[
+                        "sample_id", "dataset", "group", "subject_id", "subject_token",
+                        "gesture_code", "exercise_code", "repetition_num", "correct_label",
+                        "position", "kinect_path", "kinect_frame_count",
+                        "quality_score_normalized", "status",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow({
+                    "sample_id": "IRDS-101-18-G2-R1-1-stand",
+                    "dataset": "intelli_rehab",
+                    "group": "Patient",
+                    "subject_id": "irds:Patient:101",
+                    "subject_token": "101",
+                    "gesture_code": "2",
+                    "exercise_code": "SFR",
+                    "repetition_num": "1",
+                    "correct_label": "1",
+                    "position": "stand",
+                    "kinect_path": "SkeletonData/Simplified/101_18_2_1_1_stand.txt",
+                    "kinect_frame_count": "3",
+                    "quality_score_normalized": "0.9200",
+                    "status": "ok",
+                })
+
+            with targets_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=[
+                        "sample_id", "quality_target", "quality_mask", "quality_resolution",
+                        "exercise_target", "exercise_mask", "exercise_resolution",
+                        "exercise_error_class_target", "exercise_error_class_mask", "exercise_error_class_resolution",
+                        "global_evaluation_target", "global_evaluation_mask", "global_evaluation_resolution",
+                        "error_type_target", "error_type_mask", "error_type_resolution",
+                        "severity_target", "severity_mask", "severity_resolution",
+                        "body_part_target", "body_part_mask", "body_part_resolution",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow({
+                    "sample_id": "IRDS-101-18-G2-R1-1-stand",
+                    "quality_target": "0.9200", "quality_mask": "true", "quality_resolution": "method2",
+                    "exercise_target": "SFR", "exercise_mask": "true", "exercise_resolution": "gesture",
+                    "exercise_error_class_target": "Correct", "exercise_error_class_mask": "true", "exercise_error_class_resolution": "method2",
+                    "global_evaluation_target": "Correct", "global_evaluation_mask": "true", "global_evaluation_resolution": "method2",
+                    "error_type_target": "none", "error_type_mask": "true", "error_type_resolution": "method2",
+                    "severity_target": "", "severity_mask": "false", "severity_resolution": "not_applicable",
+                    "body_part_target": "", "body_part_mask": "false", "body_part_resolution": "not_applicable",
+                })
+
+            with splits_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=["sample_id", "split"])
+                writer.writeheader()
+                writer.writerow({"sample_id": "IRDS-101-18-G2-R1-1-stand", "split": "train"})
+
+            ds = IntelliRehabMTLDataset(
+                root,
+                split="train",
+                manifest_path=manifest_path,
+                targets_path=targets_path,
+                split_path=splits_path,
+            )
+            self.assertEqual(len(ds), 1)
+            item = ds[0]
+            self.assertEqual(item["xyz"].shape, (90, NUM_ANGLES))
+            self.assertEqual(item["exercise_code"], "SFR")
+            self.assertTrue(item["target_masks"]["quality"])
+            self.assertAlmostEqual(float(item["quality_target"]), 0.92, places=4)
 
 
 if __name__ == "__main__":

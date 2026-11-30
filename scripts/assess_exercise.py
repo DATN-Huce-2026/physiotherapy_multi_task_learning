@@ -73,7 +73,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--exercise",
-        choices=("CTK", "ELK", "RTK"),
+        choices=("CTK", "ELK", "RTK", "SFL", "SFR", "SAL", "SAR", "SFE"),
         help="Bài người tập được giao (chưa chấm nếu model dự đoán bài khác)",
     )
     parser.add_argument(

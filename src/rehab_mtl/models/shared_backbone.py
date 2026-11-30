@@ -48,6 +48,7 @@ class KeraalSharedBackbone(nn.Module):
         recurrent_hidden_size: int = 64,
         dropout: float = 0.5,  # [CHỈNH SỬA]: Tăng dropout từ 0.4 lên 0.5 để giảm thiểu Overfitting
         pooling: str = "mean",  # "mean" (Masked Global Average Pooling) or "last"
+        task_mappings: dict[str, dict[str, int]] | None = None,
     ) -> None:
         super().__init__()
         # [CHỈNH SỬA]: Xác định kích thước frame đầu vào: 12 (góc) hoặc 25*3=75 (tọa độ cũ)
@@ -61,6 +62,7 @@ class KeraalSharedBackbone(nn.Module):
             self.coordinates_per_joint = None
 
         self.pooling = pooling
+        active_mappings = task_mappings or TASK_MAPPINGS
 
         # [CHỈNH SỬA]: Lớp Linear đầu vào nhận self.input_dim (12 hoặc 75)
         self.frame_encoder = nn.Sequential(
@@ -84,7 +86,7 @@ class KeraalSharedBackbone(nn.Module):
         self.heads = nn.ModuleDict(
             {
                 task_name: nn.Linear(shared_feature_size, len(class_to_id))
-                for task_name, class_to_id in TASK_MAPPINGS.items()
+                for task_name, class_to_id in active_mappings.items()
             }
         )
 

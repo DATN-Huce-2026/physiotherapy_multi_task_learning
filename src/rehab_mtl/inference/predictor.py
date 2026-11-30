@@ -51,15 +51,15 @@ def _forward(model: KeraalSharedBackbone, sequence: np.ndarray) -> dict[str, tor
     """Forward một chuỗi qua mô hình (tự động chuyển sang góc & 90 frames nếu model dùng góc)."""
     seq = np.asarray(sequence, dtype=np.float32)
 
-    # [BỔ SUNG / CHỈNH SỬA]: Nếu mô hình học trên góc (13 hoặc checkpoint cũ 12 góc)
-    if model.input_dim in (NUM_ANGLES, 12):
+    # [BỔ SUNG / CHỈNH SỬA]: Nếu mô hình học trên góc (14 góc mới hoặc checkpoint cũ 12/13 góc)
+    if model.input_dim in (NUM_ANGLES, 14, 13, 12):
         if seq.ndim == 3 and seq.shape[1] == 25:
             # Chuỗi [T, 25, 3] -> Chuyển thành góc và nội suy về 90 frames
             features = transform_kinect_sequence_to_angles(seq, target_length=90)[:, :model.input_dim]
         elif seq.ndim == 2 and seq.shape[1] == model.input_dim:
             features = seq if len(seq) == 90 else transform_kinect_sequence_to_angles(seq, target_length=90)[:, :model.input_dim]
-        elif seq.ndim == 2 and seq.shape[1] == NUM_ANGLES and model.input_dim == 12:
-            features = seq[:, :12]
+        elif seq.ndim == 2 and seq.shape[1] >= model.input_dim:
+            features = seq[:, :model.input_dim]
         else:
             raise ValueError(f"Không thể chuyển đổi chuỗi shape {seq.shape} sang {model.input_dim} góc")
         tensor_in = torch.from_numpy(features).unsqueeze(0)  # [1, 90, input_dim]

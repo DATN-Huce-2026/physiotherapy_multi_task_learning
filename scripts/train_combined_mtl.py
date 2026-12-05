@@ -411,8 +411,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input-dim",
         type=int,
-        default=NUM_ANGLES,
-        help=f"Input feature dimension per frame (default: {NUM_ANGLES} joint angles)",
+        default=12,
+        help="Input feature dimension per frame (default: 12 joint angles)",
     )
     parser.add_argument(
         "--target-length",
@@ -494,6 +494,7 @@ def main() -> int:
     use_angles = not args.no_angles
     target_length = args.target_length
     effective_input_dim = 75 if args.no_angles else args.input_dim
+    dataset_num_angles = args.input_dim if use_angles else None
 
     print("\n--> Loading KERAAL Datasets...")
     keraal_train = KeraalMTLDataset(
@@ -505,6 +506,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
         allowed_exercises=args.keraal_exercises,
     )
@@ -517,6 +519,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
         allowed_exercises=args.keraal_exercises,
     )
@@ -529,6 +532,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
         allowed_exercises=args.keraal_exercises,
     )
@@ -543,6 +547,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
     )
     kimore_val = KimoreMTLDataset(
         kimore_root,
@@ -553,6 +558,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
     )
     kimore_test = KimoreMTLDataset(
         kimore_root,
@@ -563,6 +569,7 @@ def main() -> int:
         preload=args.preload,
         use_angles=use_angles,
         target_length=target_length,
+        num_angles=dataset_num_angles,
     )
 
     train_parts: list[Any] = [keraal_train, kimore_train]
@@ -582,6 +589,7 @@ def main() -> int:
             preload=args.preload,
             use_angles=use_angles,
             target_length=target_length,
+            num_angles=dataset_num_angles,
             allowed_exercises=args.irds_exercises,
         )
         irds_val = IntelliRehabMTLDataset(
@@ -593,6 +601,7 @@ def main() -> int:
             preload=args.preload,
             use_angles=use_angles,
             target_length=target_length,
+            num_angles=dataset_num_angles,
             allowed_exercises=args.irds_exercises,
         )
         irds_test = IntelliRehabMTLDataset(
@@ -604,6 +613,7 @@ def main() -> int:
             preload=args.preload,
             use_angles=use_angles,
             target_length=target_length,
+            num_angles=dataset_num_angles,
             allowed_exercises=args.irds_exercises,
         )
         train_parts.append(irds_train)

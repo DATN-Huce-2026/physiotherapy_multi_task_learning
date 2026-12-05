@@ -61,6 +61,7 @@ class KimoreMTLDataset(Dataset[dict[str, Any]]):
         preload: bool = False,
         use_angles: bool = True,  # [BỔ SUNG MỚI]: Chuyển chuỗi tọa độ thành 12 góc lâm sàng
         target_length: int = 90,  # [BỔ SUNG MỚI]: Cố định độ dài chuỗi T=90 frames bằng interp1d
+        num_angles: int | None = None,
     ) -> None:
         super().__init__()
         self.kimore_root = Path(kimore_root)
@@ -73,6 +74,7 @@ class KimoreMTLDataset(Dataset[dict[str, Any]]):
         self.preload = preload
         self.use_angles = use_angles
         self.target_length = target_length
+        self.num_angles = num_angles
 
         self.manifest_rows = _read_csv_by_sample_id(self.manifest_path)
         self.target_rows = _read_csv_by_sample_id(self.targets_path)
@@ -125,10 +127,16 @@ class KimoreMTLDataset(Dataset[dict[str, Any]]):
 
         # [CHỈNH SỬA / BỔ SUNG]: Biến đổi đầu vào trước khi đưa vào mô hình
         if self.use_angles:
-            # 1. Trích xuất 12 góc từng frame [T, 12] và 2. Nội suy co/giãn về đúng 90 frames [90, 12]
+            # 1. Trích xuất góc từng frame và 2. Nội suy co/giãn về đúng target_length frames
             angles_data = transform_kinect_sequence_to_angles(
                 sample["xyz"], target_length=self.target_length
             )
+            if self.num_angles is not None:
+                if self.num_angles > angles_data.shape[1]:
+                    raise ValueError(
+                        f"num_angles={self.num_angles} vượt quá số góc trích xuất ({angles_data.shape[1]})"
+                    )
+                angles_data = angles_data[:, : self.num_angles]
             xyz_tensor = torch.tensor(angles_data, dtype=torch.float32)
             seq_len = self.target_length
         else:

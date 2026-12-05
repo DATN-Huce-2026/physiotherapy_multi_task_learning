@@ -148,7 +148,7 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
         )
         return attempt
     try:
-        if model.input_dim in (NUM_ANGLES, 12):
+        if model.input_dim in (NUM_ANGLES, 14, 13, 12):
             # Cùng thứ tự với Dataset lúc train: XYZ -> góc -> 90 frame.
             # Chỉ nội suy XYZ để lấp frame mất, không lấy mẫu lại ở 10/30 FPS.
             xyz = recorder.sequence_for_angles(
@@ -174,7 +174,7 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
                 expected_exercise=args.exercise,
             )
         else:
-            raise ValueError(f"Checkpoint có input_dim={model.input_dim}, cần {NUM_ANGLES}, 12 hoặc 75")
+            raise ValueError(f"Checkpoint có input_dim={model.input_dim}, cần {NUM_ANGLES}, 12, 13, 14 hoặc 75")
     except ValueError as error:
         attempt["skipped"] = str(error)
         return attempt

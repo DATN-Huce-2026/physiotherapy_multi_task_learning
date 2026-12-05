@@ -197,15 +197,19 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
 
         if corr == "1":
             # Measure mild natural variation from reference mean for continuous quality score
-            if ex in ("SFL", "SAL"):
+            if ex == "SFL":
+                sh_z = max(0.0, float((b["rom_mean"][12] - rom[12]) / b["rom_std"][12]))
+            elif ex == "SAL":
                 sh_z = max(0.0, float((b["rom_mean"][2] - rom[2]) / b["rom_std"][2]))
-            elif ex in ("SFR", "SAR"):
+            elif ex == "SFR":
+                sh_z = max(0.0, float((b["rom_mean"][13] - rom[13]) / b["rom_std"][13]))
+            elif ex == "SAR":
                 sh_z = max(0.0, float((b["rom_mean"][3] - rom[3]) / b["rom_std"][3]))
-            else:
+            else:  # SFE
                 sh_z = max(
                     0.0,
-                    float((b["rom_mean"][2] - rom[2]) / b["rom_std"][2]),
-                    float((b["rom_mean"][3] - rom[3]) / b["rom_std"][3]),
+                    float((b["rom_mean"][12] - rom[12]) / b["rom_std"][12]),
+                    float((b["rom_mean"][13] - rom[13]) / b["rom_std"][13]),
                 )
             trunk_z = max(0.0, float((rom[11] - b["rom_mean"][11]) / b["rom_std"][11]))
             dev = 0.7 * sh_z + 0.3 * trunk_z
@@ -237,9 +241,11 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
             }
             continue
 
-        # Incorrect / poorly executed repetition (Method 2 biomechanical analysis)
+        # Incorrect / poorly executed repetition (Method 2 biomechanical analysis with 14 angles)
         if ex in ("SFL", "SAL"):
-            sh_idx, el_idx, opp_sh, opp_el = 2, 0, 3, 1
+            # SFL uses left_shoulder_forward (idx 12), SAL uses lateral left_shoulder (idx 2)
+            sh_idx = 12 if ex == "SFL" else 2
+            el_idx, opp_sh, opp_el = 0, (13 if ex == "SFL" else 3), 1
             active_bp = "LeftArm"
             z_rom = float((b["rom_mean"][sh_idx] - rom[sh_idx]) / b["rom_std"][sh_idx])
             z_el = float(
@@ -250,7 +256,9 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
                 )
             )
         elif ex in ("SFR", "SAR"):
-            sh_idx, el_idx, opp_sh, opp_el = 3, 1, 2, 0
+            # SFR uses right_shoulder_forward (idx 13), SAR uses lateral right_shoulder (idx 3)
+            sh_idx = 13 if ex == "SFR" else 3
+            el_idx, opp_sh, opp_el = 1, (12 if ex == "SFR" else 2), 0
             active_bp = "RightArm"
             z_rom = float((b["rom_mean"][sh_idx] - rom[sh_idx]) / b["rom_std"][sh_idx])
             z_el = float(
@@ -260,15 +268,15 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
                     (rom[opp_el] - b["rom_mean"][opp_el]) / b["rom_std"][opp_el] * 0.75,
                 )
             )
-        else:  # SFE (Bilateral Shoulder Forward Elevation)
+        else:  # SFE (Bilateral Shoulder Forward Elevation uses forward angles 12 & 13)
             active_bp = "BothArms"
             z_rom = float(
                 max(
-                    (b["rom_mean"][2] - rom[2]) / b["rom_std"][2],
-                    (b["rom_mean"][3] - rom[3]) / b["rom_std"][3],
+                    (b["rom_mean"][12] - rom[12]) / b["rom_std"][12],
+                    (b["rom_mean"][13] - rom[13]) / b["rom_std"][13],
                 )
             )
-            asym = float(abs(rom[2] - rom[3]) / 10.0)
+            asym = float(abs(rom[12] - rom[13]) / 10.0)
             z_el = float(
                 max(
                     (rom[0] - b["rom_mean"][0]) / b["rom_std"][0],

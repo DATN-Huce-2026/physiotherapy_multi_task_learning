@@ -34,27 +34,45 @@ Hệ thống linh hoạt nhận **Video / Luồng Frame ảnh** hoặc **Chuỗi
 - **Chuẩn sử dụng**:
   1. **Đầu vào từ Camera / Client**: **MediaPipe Pose (BlazePose) 33 điểm 3D** (`pose_world_landmarks`, tọa độ thực `x, y, z` tính bằng mét + độ rõ `visibility`). Cần thấy rõ 14 khớp chính (2 vai, 2 khuỷu tay, 2 cổ tay, 2 hông, 2 gối, 2 cổ chân, 2 mũi chân với `visibility >= 0.5`).
   2. **Bước chuyển đổi trung gian**: Hệ thống ánh xạ từ **33 điểm MediaPipe $\rightarrow$ 25 khớp chuẩn Kinect v2** (`[T, 25, 3]`).
-  3. **Đầu vào thực tế của mạng Neural (Model v11)**: Từ chuỗi $T$ frames của 25 khớp Kinect, hệ thống trích xuất **12 góc khớp giải phẫu 3D** (khuỷu tay, vai, háng, gối, cổ chân trái/phải, độ gập cột sống, độ nghiêng thân mình) và nội suy tuyến tính co/giãn về **chuỗi cố định $N = 90$ frames** (Tensor kích thước `[90, 12]`). *(Hỗ trợ tương thích ngược với model cũ dùng tọa độ `[T, 75]`).*
+  3. **Đầu vào thực tế của mạng Neural (Model v12+)**: Từ chuỗi $T$ frames của 25 khớp Kinect, hệ thống trích xuất **14 góc khớp giải phẫu 3D** (khuỷu tay, vai, háng, gối, cổ chân trái/phải, độ gập cột sống, độ nghiêng thân mình, cộng thêm 2 góc hướng nâng vai trước ngực để phân biệt `SFL`/`SFR` với `SAL`/`SAR`) và nội suy tuyến tính co/giãn về **chuỗi cố định $N = 90$ frames** (Tensor kích thước `[90, 14]`). *(Hỗ trợ tương thích ngược với model cũ dùng 12 góc `[90, 12]` hoặc tọa độ `[T, 75]`).*
 
 ---
 
 ## 3. Đầu ra (Output) & Định dạng JSON
 
 ### A. Tên / Mã bài tập (`exercise`)
-Hiện tại model hỗ trợ danh sách **3 bài tập** phục hồi chức năng chuẩn tập dữ liệu KERAAL:
+Hiện tại model hỗ trợ danh sách **8 bài tập** phục hồi chức năng từ 2 tập dữ liệu **KERAAL** (3 bài gốc) và **IntelliRehabDS** (5 bài mới bổ sung):
 
-| Mã bài tập (`code`) | Tên bài tập hiển thị (`exercise_name`) | Mô tả động tác |
-| :--- | :--- | :--- |
-| **`CTK`** | `CTK - Che mặt (Cache-tête)` | Gập hai tay đưa lên che mặt / chạm đầu |
-| **`ELK`** | `ELK - Kéo giãn bên (Étirement latéral)` | Nghiêng thân mình sang bên kết hợp nâng tay kéo giãn |
-| **`RTK`** | `RTK - Xoay thân (Rotation du tronc)` | Giơ tay và xoay vặn thân trên sang hai bên |
+| Mã bài tập (`code`) | Tên bài tập hiển thị (`exercise_name`) | Nguồn Dataset | Mô tả động tác |
+| :--- | :--- | :--- | :--- |
+| **`CTK`** | `CTK - Che mặt (Cache-tête)` | KERAAL | Gập hai tay đưa lên che mặt / chạm đầu |
+| **`ELK`** | `ELK - Kéo giãn bên (Étirement latéral)` | KERAAL | Nghiêng thân mình sang bên kết hợp nâng tay kéo giãn |
+| **`RTK`** | `RTK - Xoay thân (Rotation du tronc)` | KERAAL | Giơ tay và xoay vặn thân trên sang hai bên |
+| **`SFL`** | `SFL - Gập nâng vai trái ra trước (Shoulder Flexion Left)` | IntelliRehabDS | Duỗi thẳng và nâng cánh tay trái về phía trước lên cao |
+| **`SFR`** | `SFR - Gập nâng vai phải ra trước (Shoulder Flexion Right)` | IntelliRehabDS | Duỗi thẳng và nâng cánh tay phải về phía trước lên cao |
+| **`SAL`** | `SAL - Dang vai trái sang ngang (Shoulder Abduction Left)` | IntelliRehabDS | Duỗi thẳng và dang cánh tay trái sang ngang lên cao |
+| **`SAR`** | `SAR - Dang vai phải sang ngang (Shoulder Abduction Right)` | IntelliRehabDS | Duỗi thẳng và dang cánh tay phải sang ngang lên cao |
+| **`SFE`** | `SFE - Đan hai tay nâng lên cao (Shoulder Forward Elevation)` | IntelliRehabDS | Đan hai tay trước thân và nâng thẳng đồng thời lên qua đầu |
 
-*(Nếu người dùng chọn trước bài tập `expected_exercise` nhưng tập sang bài khác, hoặc động tác lạ khiến độ tin cậy nhận diện bài tập `< 60%`, model sẽ trả về ngay trạng thái `"SAI"` với điểm `0.0` và cảnh báo sai bài / động tác không khớp).*
+*(Xem chi tiết đầy đủ kí hiệu, mã gốc dataset và danh mục lỗi từng bài tại [danh_sach_bai_tap.md](danh_sach_bai_tap.md)).*
+
+Trong chế độ `exercise_mode="verify"` (mặc định), nếu bài dự đoán khác
+`expected_exercise` với độ tin cậy ≥ 60%, hệ thống trả `"SAI"`, điểm `0.0`
+và lỗi `WrongExercise`. Nếu độ tin cậy < 60%, hệ thống trả
+`"CHƯA ĐỦ TIN CẬY"`, `passed=null`, `score=null`, `error=null`.
+
+Chế độ kiểm thử `exercise_mode="selected"` yêu cầu `expected_exercise` và
+bỏ hai bước chặn trên. `exercise` là bài đã chọn để hiệu chỉnh/diễn giải lỗi;
+`exercise_confidence` là xác suất model gán cho bài đã chọn.
+`predicted_exercise` và `predicted_exercise_confidence` giữ dự đoán nhận diện
+thực tế. `warnings` luôn nêu rõ đây là đánh giá tham khảo: bài đã chọn chưa
+được truyền vào mạng neural, nên chế độ này không bảo đảm các nhánh lỗi dự
+đoán đúng. CLI tương ứng: `--exercise ELK --exercise-mode selected`.
 
 ### B. Trạng thái Đúng/Sai, Điểm số & Số Rep
 - **Trạng thái**:
-  - `passed`: `true` (Đúng) hoặc `false` (Sai — bao gồm cả sai kỹ thuật, tập nhầm bài, hoặc động tác lạ không nhận diện được).
-  - `verdict`: `"ĐÚNG"` hoặc `"SAI"`.
+  - `passed`: `true` (Đúng), `false` (Sai), hoặc `null` khi chưa đủ tin cậy nhận diện trong chế độ `verify`.
+  - `verdict`: `"ĐÚNG"`, `"SAI"` hoặc `"CHƯA ĐỦ TIN CẬY"`.
 - **Điểm số (`score`)**: Tính trên **thang 0 – 100** (số thực làm tròn 1 chữ số thập phân, ví dụ `85.4`), kèm xếp loại `grade`:
   - `Tốt` ($\ge 80$), `Khá` ($65 - 79.9$), `Đạt` ($50 - 64.9$), `Chưa đạt` ($35 - 49.9$), `Kém` ($< 35$).
   - Điểm được tổng hợp từ **Độ đúng phân loại** (`correctness`, thang 0–100) và **Chất lượng chuyển động KiMoRe** (`quality`, thang 0–100).

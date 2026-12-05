@@ -26,6 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from rehab_mtl.inference.assessment import (  # noqa: E402
+    DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
     DEFAULT_MIN_ERROR_CONFIDENCE,
     DEFAULT_PASS_SCORE,
     assess,
@@ -52,6 +53,11 @@ COUNTDOWN_SECONDS = 3.0
 MIN_CLIP_SECONDS = 3.0
 MIN_VISIBLE_RATIO = 0.7
 MAX_INTERPOLATION_GAP_SECONDS = 0.5
+DEFAULT_MODEL_PATH = (
+    PROJECT_ROOT / "artifacts" / "Model v14" / "best_model.pt"
+    if (PROJECT_ROOT / "artifacts" / "Model v14" / "best_model.pt").is_file()
+    else PROJECT_ROOT / "artifacts" / "Model v12" / "best_model.pt"
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -74,12 +80,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exercise",
         choices=("CTK", "ELK", "RTK", "SFL", "SFR", "SAL", "SAR", "SFE"),
-        help="Bài người tập được giao (chưa chấm nếu model dự đoán bài khác)",
+        help="Bài người tập được giao; dùng cùng --exercise-mode selected để kiểm thử lỗi theo bài này",
+    )
+    parser.add_argument(
+        "--exercise-mode",
+        choices=("verify", "selected"),
+        default="verify",
+        help="verify: kiểm tra nhận diện bài (mặc định); selected: đánh giá tham khảo theo --exercise dù nhận diện khác",
     )
     parser.add_argument(
         "--model",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v11" / "best_model.pt",
+        default=DEFAULT_MODEL_PATH,
+    )
+    parser.add_argument(
+        "--wrong-exercise-confidence",
+        type=float,
+        default=DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
+        help="Ngưỡng nhận diện bài khác để báo WrongExercise trên model Exercise-Conditioned (mặc định: 0.88)",
     )
     parser.add_argument("--pass-score", type=float, default=DEFAULT_PASS_SCORE)
     parser.add_argument(
@@ -140,22 +158,37 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
             features = transform_kinect_sequence_to_angles(xyz, target_length=90)[:, :model.input_dim]
             if features.shape != (90, model.input_dim) or not np.isfinite(features).all():
                 raise ValueError("Chuỗi góc đầu vào không hợp lệ")
-            probabilities, quality = predict(model, features)
+            probabilities, quality = predict(
+                model,
+                features,
+                expected_exercise=args.exercise,
+            )
         elif model.input_dim == 75:
             # Giữ cách dự đoán của checkpoint tọa độ cũ.
             keraal_sequence = recorder.sequence(KERAAL_FPS)
             kimore_sequence = recorder.sequence(KIMORE_FPS)
-            probabilities, quality = predict(model, keraal_sequence, kimore_sequence)
+            probabilities, quality = predict(
+                model,
+                keraal_sequence,
+                kimore_sequence,
+                expected_exercise=args.exercise,
+            )
         else:
             raise ValueError(f"Checkpoint có input_dim={model.input_dim}, cần {NUM_ANGLES}, 12 hoặc 75")
     except ValueError as error:
         attempt["skipped"] = str(error)
         return attempt
 
+    is_conditioned_eval = bool(
+        getattr(model, "exercise_conditioned", False) and args.exercise is not None
+    )
     result = assess(
         probabilities,
         quality if args.quality_weight > 0 else None,
         expected_exercise=args.exercise,
+        exercise_mode=args.exercise_mode,
+        conditioned=is_conditioned_eval,
+        wrong_exercise_confidence=args.wrong_exercise_confidence,
         pass_score=args.pass_score,
         min_error_confidence=args.min_error_confidence,
         quality_weight=args.quality_weight,
@@ -182,10 +215,25 @@ def print_attempt(number: int, attempt: dict[str, Any]) -> None:
         for warning in result["warnings"]:
             print(f"  Lý do   : {warning}")
         return
-    print(
-        f"  Bài tập : {result['exercise_name']} "
-        f"(độ tin cậy {result['exercise_confidence']:.0%})"
-    )
+    if result.get("conditioned"):
+        print(f"  Bài giao: {result['exercise_name']}")
+        print(
+            f"  Nhận diện chuyển động: {result['predicted_exercise']} "
+            f"({result['predicted_exercise_confidence']:.0%}); "
+            f"xác suất khớp bài giao {result['exercise_confidence']:.0%}"
+        )
+    elif result.get("exercise_mode") == "selected":
+        print(f"  Bài chọn: {result['exercise_name']} (đánh giá tham khảo)")
+        print(
+            f"  Model đoán: {result['predicted_exercise']} "
+            f"({result['predicted_exercise_confidence']:.0%}); "
+            f"xác suất bài đã chọn {result['exercise_confidence']:.0%}"
+        )
+    else:
+        print(
+            f"  Bài tập : {result['exercise_name']} "
+            f"(độ tin cậy {result['exercise_confidence']:.0%})"
+        )
     detail = f"độ đúng {result['correctness']}"
     if result["quality"] is not None:
         detail += f", chất lượng {result['quality']}"
@@ -221,7 +269,7 @@ def overlay_lines(state, recorder, last_attempt, now, countdown_end, is_webcam, 
             if result["passed"] is None:
                 lines.append(
                     (
-                        f"NOT SCORED | selected {result['expected_exercise']} | "
+                        f"NOT SCORED | selected {result.get('expected_exercise') or 'auto'} | "
                         f"predicted {result['exercise']} {result['exercise_confidence']:.0%}",
                         (0, 180, 255),
                     )
@@ -229,6 +277,16 @@ def overlay_lines(state, recorder, last_attempt, now, countdown_end, is_webcam, 
             else:
                 color = (0, 220, 0) if result["passed"] else (0, 0, 255)
                 label = "CORRECT" if result["passed"] else "INCORRECT"
+                if result.get("exercise_mode") == "selected" and not result.get("conditioned"):
+                    label = "PROVISIONAL " + label
+                    lines.append(
+                        (
+                            f"Selected {result['exercise']} | predicted "
+                            f"{result['predicted_exercise']} "
+                            f"{result['predicted_exercise_confidence']:.0%}",
+                            (0, 180, 255),
+                        )
+                    )
                 lines.append(
                     (f"{label} | Score {result['score']:.0f}/100 | {result['exercise']}", color)
                 )
@@ -466,7 +524,11 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    return run(build_arg_parser().parse_args())
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if args.exercise_mode == "selected" and args.exercise is None:
+        parser.error("--exercise-mode selected cần --exercise")
+    return run(args)
 
 
 if __name__ == "__main__":

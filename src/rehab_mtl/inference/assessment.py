@@ -35,10 +35,12 @@ ERROR_CODES = ("Error1", "Error2", "Error3", "Other")
 DEFAULT_PASS_SCORE = 40.0
 DEFAULT_MIN_ERROR_CONFIDENCE = 0.40
 DEFAULT_MIN_EXERCISE_CONFIDENCE = 0.60
+DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE = 0.88
 MIN_LENIENT_CORRECTNESS = 30.0
 DEFAULT_QUALITY_WEIGHT = 0.5
 DEFAULT_SCORING_MODE = "penalty"
 VALID_SCORING_MODES = ("penalty", "strict")
+VALID_EXERCISE_MODES = ("verify", "selected")
 
 # Hiệu chỉnh xác suất nền (Prior Calibration) cho bài ELK do tập train KERAAL bị mất cân bằng cục bộ
 # (trong KERAAL train, riêng bài ELK chỉ có 27 mẫu Correct nhưng có tới 50 mẫu Error2 và 10 mẫu Incomplete).
@@ -89,6 +91,9 @@ def assess(
     quality: float | None = None,
     *,
     expected_exercise: str | None = None,
+    exercise_mode: str = "verify",
+    conditioned: bool = False,
+    wrong_exercise_confidence: float = DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
     pass_score: float = DEFAULT_PASS_SCORE,
     min_error_confidence: float = DEFAULT_MIN_ERROR_CONFIDENCE,
     min_exercise_confidence: float = DEFAULT_MIN_EXERCISE_CONFIDENCE,
@@ -96,12 +101,29 @@ def assess(
     scoring_mode: str = DEFAULT_SCORING_MODE,
     descriptions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Assess a prediction, supporting both unconditioned and exercise-conditioned models.
+
+    - When ``conditioned=True`` and ``expected_exercise`` is provided, the neural error
+      heads have already been conditioned on ``expected_exercise``. ``verify`` mode grades
+      technical errors for ``expected_exercise`` directly unless ``heads['exercise']``
+      predicts a completely different exercise with confidence >= ``wrong_exercise_confidence``.
+    - When ``conditioned=False`` (legacy checkpoints), ``selected`` bypasses recognition
+      gates for diagnostics without conditioning the neural error heads.
+    """
+    if exercise_mode not in VALID_EXERCISE_MODES:
+        raise ValueError(f"exercise_mode phải là một trong {VALID_EXERCISE_MODES}")
+    if expected_exercise is not None and expected_exercise not in TASK_LABELS["exercise"]:
+        raise ValueError(f"Mã bài tập không hợp lệ: {expected_exercise!r}")
+    if exercise_mode == "selected" and expected_exercise is None:
+        raise ValueError("Chế độ selected cần expected_exercise")
     if not 0 < pass_score < 100:
         raise ValueError("pass_score phải nằm trong (0, 100)")
     if not 0 <= min_error_confidence <= 1:
         raise ValueError("min_error_confidence phải nằm trong [0, 1]")
     if not 0 <= min_exercise_confidence <= 1:
         raise ValueError("min_exercise_confidence phải nằm trong [0, 1]")
+    if not 0 <= wrong_exercise_confidence <= 1:
+        raise ValueError("wrong_exercise_confidence phải nằm trong [0, 1]")
     if not 0 <= quality_weight <= 1:
         raise ValueError("quality_weight phải nằm trong [0, 1]")
     if scoring_mode not in VALID_SCORING_MODES:
@@ -111,8 +133,33 @@ def assess(
     descriptions = descriptions or load_descriptions()
     probs = {task: np.asarray(probabilities[task], dtype=float) for task in TASK_LABELS}
 
-    exercise, exercise_conf = _top("exercise", probs["exercise"])
-    if exercise in EXERCISE_PRIOR_CALIBRATION:
+    use_conditioned = bool(conditioned and expected_exercise is not None)
+    predicted_exercise, predicted_conf = _top("exercise", probs["exercise"])
+    exercise = (
+        expected_exercise
+        if (exercise_mode == "selected" or use_conditioned)
+        else predicted_exercise
+    )
+    assert exercise is not None
+    exercise_conf = round(float(probs["exercise"][TASK_LABELS["exercise"].index(exercise)]), 4)
+    recognition: dict[str, Any] = {
+        "exercise_mode": exercise_mode,
+        "expected_exercise": expected_exercise,
+        "predicted_exercise": predicted_exercise,
+        "predicted_exercise_confidence": predicted_conf,
+    }
+    if use_conditioned:
+        recognition["conditioned"] = True
+
+    warnings: list[str] = []
+    if exercise_mode == "selected" and not use_conditioned:
+        warnings.append(
+            f"Đánh giá tham khảo theo bài đã chọn {exercise}; model nhận diện "
+            f"{predicted_exercise} ({predicted_conf:.0%}), xác suất của bài đã chọn "
+            f"là {exercise_conf:.0%}. Các nhánh lỗi chưa nhận bài đã chọn làm đầu vào; "
+            "chế độ này không bảo đảm xác định đúng lỗi kỹ thuật."
+        )
+    if not use_conditioned and exercise in EXERCISE_PRIOR_CALIBRATION:
         for task, multipliers in EXERCISE_PRIOR_CALIBRATION[exercise].items():
             if task in probs and len(probs[task]) == len(multipliers):
                 scaled = probs[task] * np.asarray(multipliers, dtype=float)
@@ -121,84 +168,125 @@ def assess(
                     probs[task] = scaled / total
 
     exercise_name = descriptions["exercise_names"].get(exercise, exercise)
+    predicted_name = descriptions["exercise_names"].get(predicted_exercise, predicted_exercise)
     head_predictions = {
         task: dict(zip(("label", "confidence"), _top(task, probs[task])))
         for task in TASK_LABELS
     }
 
-    if expected_exercise and expected_exercise != exercise:
-        expected_name = descriptions["exercise_names"].get(expected_exercise, expected_exercise)
-        message = (
-            f"Sai bài tập: hệ thống nhận diện {exercise_name} ({exercise_conf:.0%}), "
-            f"khác bài đã chọn {expected_name}."
-        )
-        return {
-            "exercise": exercise,
-            "exercise_name": exercise_name,
-            "exercise_confidence": exercise_conf,
-            "verdict": "SAI",
-            "passed": False,
-            "score": 0.0,
-            "grade": grade_of(0.0),
-            "correctness": 0.0,
-            "quality": None,
-            "pass_score": pass_score,
-            "min_error_confidence": min_error_confidence,
-            "min_exercise_confidence": min_exercise_confidence,
-            "scoring_mode": scoring_mode,
-            "head_predictions": head_predictions,
-            "warnings": [message],
-            "error": {
-                "reason": "WrongExercise",
-                "error_type": "WrongExercise",
-                "error_type_confidence": exercise_conf,
-                "description": f"Tập sai bài: cần tập {expected_name}, nhưng đang tập {exercise_name}",
-                "body_part": None,
-                "body_part_confidence": None,
-                "severity": "LargeError",
-                "severity_confidence": exercise_conf,
-                "message": message,
-            },
-            "failure_reason": "exercise_mismatch",
-            "expected_exercise": expected_exercise,
-        }
+    if use_conditioned:
+        if (
+            exercise_mode == "verify"
+            and expected_exercise is not None
+            and predicted_exercise != expected_exercise
+            and predicted_conf >= wrong_exercise_confidence
+        ):
+            expected_name = descriptions["exercise_names"].get(expected_exercise, expected_exercise)
+            message = (
+                f"Sai bài tập: hệ thống nhận diện {predicted_name} ({predicted_conf:.0%}), "
+                f"khác hẳn bài đã giao {expected_name}."
+            )
+            return {
+                **recognition,
+                "exercise": predicted_exercise,
+                "exercise_name": predicted_name,
+                "exercise_confidence": predicted_conf,
+                "verdict": "SAI",
+                "passed": False,
+                "score": 0.0,
+                "grade": grade_of(0.0),
+                "correctness": 0.0,
+                "quality": None,
+                "pass_score": pass_score,
+                "min_error_confidence": min_error_confidence,
+                "min_exercise_confidence": min_exercise_confidence,
+                "scoring_mode": scoring_mode,
+                "head_predictions": head_predictions,
+                "warnings": [],
+                "error": {
+                    "reason": "WrongExercise",
+                    "error_type": "WrongExercise",
+                    "error_type_confidence": predicted_conf,
+                    "description": f"Tập sai bài: cần tập {expected_name}, nhưng đang tập {predicted_name}",
+                    "body_part": None,
+                    "body_part_confidence": None,
+                    "severity": "LargeError",
+                    "severity_confidence": predicted_conf,
+                    "message": message,
+                },
+                "failure_reason": "exercise_mismatch",
+            }
+        if predicted_exercise != exercise:
+            warnings.append(
+                f"Hình thái động tác giống {predicted_name} ({predicted_conf:.0%}) do lệch kỹ thuật; "
+                f"hệ thống đã chấm lỗi theo bài được giao {exercise_name}."
+            )
+    else:
+        if exercise_mode == "verify" and expected_exercise and expected_exercise != exercise and exercise_conf >= min_exercise_confidence:
+            expected_name = descriptions["exercise_names"].get(expected_exercise, expected_exercise)
+            message = (
+                f"Sai bài tập: hệ thống nhận diện {exercise_name} ({exercise_conf:.0%}), "
+                f"khác bài đã chọn {expected_name}."
+            )
+            return {
+                **recognition,
+                "exercise": exercise,
+                "exercise_name": exercise_name,
+                "exercise_confidence": exercise_conf,
+                "verdict": "SAI",
+                "passed": False,
+                "score": 0.0,
+                "grade": grade_of(0.0),
+                "correctness": 0.0,
+                "quality": None,
+                "pass_score": pass_score,
+                "min_error_confidence": min_error_confidence,
+                "min_exercise_confidence": min_exercise_confidence,
+                "scoring_mode": scoring_mode,
+                "head_predictions": head_predictions,
+                "warnings": [],
+                "error": {
+                    "reason": "WrongExercise",
+                    "error_type": "WrongExercise",
+                    "error_type_confidence": exercise_conf,
+                    "description": f"Tập sai bài: cần tập {expected_name}, nhưng đang tập {exercise_name}",
+                    "body_part": None,
+                    "body_part_confidence": None,
+                    "severity": "LargeError",
+                    "severity_confidence": exercise_conf,
+                    "message": message,
+                },
+                "failure_reason": "exercise_mismatch",
+            }
 
-    if exercise_conf < min_exercise_confidence:
-        message = (
-            f"Động tác không khớp với các bài tập đã học "
-            f"(độ tin cậy nhận diện bài tập chỉ đạt {exercise_conf:.0%}, "
-            f"dưới ngưỡng {min_exercise_confidence:.0%})."
-        )
-        return {
-            "exercise": exercise,
-            "exercise_name": exercise_name,
-            "exercise_confidence": exercise_conf,
-            "verdict": "SAI",
-            "passed": False,
-            "score": 0.0,
-            "grade": grade_of(0.0),
-            "correctness": 0.0,
-            "quality": None,
-            "pass_score": pass_score,
-            "min_error_confidence": min_error_confidence,
-            "min_exercise_confidence": min_exercise_confidence,
-            "scoring_mode": scoring_mode,
-            "head_predictions": head_predictions,
-            "warnings": [message],
-            "error": {
-                "reason": "UnknownExercise",
-                "error_type": "UnknownExercise",
-                "error_type_confidence": round(1.0 - exercise_conf, 4),
-                "description": "Động tác không thuộc các bài tập đã được huấn luyện (CTK, ELK, RTK)",
-                "body_part": None,
-                "body_part_confidence": None,
-                "severity": "LargeError",
-                "severity_confidence": round(1.0 - exercise_conf, 4),
-                "message": message,
-            },
-            "failure_reason": "unknown_exercise",
-            **({"expected_exercise": expected_exercise} if expected_exercise else {}),
-        }
+        if exercise_mode == "verify" and exercise_conf < min_exercise_confidence:
+            message = (
+                f"Chưa xác định chắc chắn bài tập: model dự đoán {exercise_name} "
+                f"với độ tin cậy {exercise_conf:.0%}, "
+                f"dưới ngưỡng {min_exercise_confidence:.0%}. "
+                "Chưa thể kết luận đúng/sai hoặc xác định lỗi kỹ thuật; "
+                "hãy kiểm tra mã bài đã chọn và ghi lại toàn bộ động tác với toàn thân trong khung hình."
+            )
+            return {
+                **recognition,
+                "exercise": exercise,
+                "exercise_name": exercise_name,
+                "exercise_confidence": exercise_conf,
+                "verdict": "CHƯA ĐỦ TIN CẬY",
+                "passed": None,
+                "score": None,
+                "grade": None,
+                "correctness": None,
+                "quality": None,
+                "pass_score": pass_score,
+                "min_error_confidence": min_error_confidence,
+                "min_exercise_confidence": min_exercise_confidence,
+                "scoring_mode": scoring_mode,
+                "head_predictions": head_predictions,
+                "warnings": [message],
+                "error": None,
+                "failure_reason": "low_exercise_confidence",
+            }
 
     # Lớp 0 của 3 head này là "đúng"
     head_correctness = [
@@ -206,8 +294,6 @@ def assess(
         for task in CORRECT_HEADS
     ]
     correctness = 100.0 * float(np.mean(head_correctness))
-
-    warnings: list[str] = []
 
     # Trích xuất thông tin lỗi tiềm năng
     eec = dict(zip(TASK_LABELS["exercise_error_class"], probs["exercise_error_class"]))
@@ -313,6 +399,7 @@ def assess(
     score = round(score, 1)
 
     return {
+        **recognition,
         "exercise": exercise,
         "exercise_name": descriptions["exercise_names"].get(exercise, exercise),
         "exercise_confidence": exercise_conf,

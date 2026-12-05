@@ -108,6 +108,45 @@ def augment_skeleton_batch(
     return out
 
 
+def _build_exercise_condition_ids(
+    model: nn.Module,
+    target_ids: Mapping[str, torch.Tensor],
+    target_masks: Mapping[str, torch.Tensor],
+    batch_size: int,
+    device: torch.device,
+    *,
+    training: bool,
+    condition_dropout: float = 0.0,
+    use_exercise_condition: bool = True,
+) -> torch.Tensor | None:
+    """Tạo tensor exercise_ids cho các nhánh bắt lỗi có điều kiện (Exercise-Conditioned MTL).
+
+    - Nếu model không bật exercise_conditioned: trả về None.
+    - Chỉ lấy nhãn bài tập thật ở những mẫu có exercise_mask=True (KERAAL, IntelliRehabDS);
+      các mẫu không có nhãn bài tập (ví dụ KiMoRe) nhận unk_exercise_id.
+    - Khi training=True, ngẫu nhiên ẩn mã bài tập về unk_exercise_id với xác suất condition_dropout.
+    """
+    if not getattr(model, "exercise_conditioned", False):
+        return None
+
+    unk_id = int(getattr(model, "unk_exercise_id"))
+    cond_ids = torch.full((batch_size,), unk_id, dtype=torch.long, device=device)
+    if not use_exercise_condition:
+        return cond_ids
+
+    if "exercise" in target_ids and "exercise" in target_masks:
+        ex_mask = target_masks["exercise"]
+        ex_ids = target_ids["exercise"]
+        valid = ex_mask & (ex_ids >= 0) & (ex_ids < unk_id)
+        cond_ids = torch.where(valid, ex_ids, cond_ids)
+
+    if training and condition_dropout > 0.0:
+        drop_mask = torch.rand(batch_size, device=device) < condition_dropout
+        cond_ids = torch.where(drop_mask, torch.full_like(cond_ids, unk_id), cond_ids)
+
+    return cond_ids
+
+
 def _run_epoch(
     model: nn.Module,
     batches: Iterable[Mapping[str, Any]],
@@ -118,6 +157,7 @@ def _run_epoch(
     class_weights: Mapping[str, torch.Tensor] | None = None,
     max_grad_norm: float | None = 1.0,
     augment: bool = False,
+    condition_dropout: float = 0.0,
 ) -> dict[str, Any]:
     training = optimizer is not None
     model.train(training)
@@ -141,7 +181,20 @@ def _run_epoch(
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
-            logits = model(xyz, lengths)
+            cond_ids = _build_exercise_condition_ids(
+                model,
+                target_ids,
+                target_masks,
+                batch_size,
+                device,
+                training=training,
+                condition_dropout=condition_dropout,
+            )
+            logits = (
+                model(xyz, lengths, exercise_ids=cond_ids)
+                if cond_ids is not None
+                else model(xyz, lengths)
+            )
             total_loss, task_losses = masked_multitask_cross_entropy(
                 logits,
                 target_ids,
@@ -206,6 +259,7 @@ def fit(
     checkpoint_dir: str | Path | None = None,
     best_model_filename: str = "best_model.pt",
     augment: bool = True,
+    condition_dropout: float = 0.2,
     early_stopping_patience: int | None = None,  # [BỔ SUNG MỚI]: Dừng huấn luyện sớm nếu val loss không cải thiện sau N epochs
     verbose: bool = True,
 ) -> list[dict[str, Any]]:
@@ -222,6 +276,8 @@ def fit(
     """
     if epochs < 1:
         raise ValueError("epochs must be at least 1")
+    if not 0.0 <= condition_dropout <= 1.0:
+        raise ValueError("condition_dropout must be in [0.0, 1.0]")
 
     selected_device = torch.device(device)
     history: list[dict[str, Any]] = []
@@ -246,6 +302,7 @@ def fit(
             class_weights=class_weights,
             max_grad_norm=max_grad_norm,
             augment=augment,
+            condition_dropout=condition_dropout,
         )
         validation_metrics = _run_epoch(
             model,
@@ -256,6 +313,7 @@ def fit(
             class_weights=class_weights,
             max_grad_norm=None,
             augment=False,
+            condition_dropout=0.0,
         )
 
         val_loss = validation_metrics["loss"]
@@ -328,6 +386,7 @@ def evaluate(
     *,
     task_weights: Mapping[str, float] | None = None,
     class_weights: Mapping[str, torch.Tensor] | None = None,
+    use_exercise_condition: bool = True,
 ) -> dict[str, Any]:
     """Chạy đánh giá mô hình trên tập dữ liệu (test hoặc validation), tính loss, accuracy và macro F1.
 
@@ -359,7 +418,21 @@ def evaluate(
         if batch_size == 0:
             continue
 
-        logits = model(xyz, lengths)
+        cond_ids = _build_exercise_condition_ids(
+            model,
+            target_ids,
+            target_masks,
+            batch_size,
+            selected_device,
+            training=False,
+            condition_dropout=0.0,
+            use_exercise_condition=use_exercise_condition,
+        )
+        logits = (
+            model(xyz, lengths, exercise_ids=cond_ids)
+            if cond_ids is not None
+            else model(xyz, lengths)
+        )
         total_loss, task_losses = masked_multitask_cross_entropy(
             logits,
             target_ids,

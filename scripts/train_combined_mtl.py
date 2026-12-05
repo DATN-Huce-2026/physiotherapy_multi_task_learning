@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import ConcatDataset, DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, WeightedRandomSampler
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -124,6 +124,48 @@ def compute_keraal_class_weights(
                 tensor_w[nonzero_mask] = tensor_w[nonzero_mask] / mean_w
         computed[task_name] = tensor_w
     return computed
+
+
+def compute_balanced_sample_weights(train_parts: list[Any]) -> torch.Tensor:
+    """Tính trọng số lấy mẫu cân bằng theo từng cặp (bài tập, Correct/Error).
+
+    Giúp ngăn các nhánh lỗi có điều kiện (Exercise-Conditioned) học lệch theo tỉ lệ
+    mẫu Đúng/Sai của từng bài tập (ví dụ ELK nhiều mẫu sai, SAR/SAL nhiều mẫu đúng).
+    Các mẫu KiMoRe (chỉ học quality) giữ trọng số trung tính 1.0.
+    """
+    buckets: list[tuple[str, str]] = []
+    for ds in train_parts:
+        target_rows = getattr(ds, "target_rows", {})
+        sample_ids = getattr(ds, "sample_ids", [])
+        for sid in sample_ids:
+            row = target_rows.get(sid, {})
+            if row.get("exercise_mask") == "true" and row.get("global_evaluation_mask") == "true":
+                ex = row.get("exercise_target", "UNK")
+                status = "Correct" if row.get("global_evaluation_target") == "Correct" else "Error"
+                buckets.append((ex, status))
+            elif row.get("exercise_mask") == "true":
+                buckets.append((row.get("exercise_target", "UNK"), "Unlabeled"))
+            else:
+                buckets.append(("KIMORE", "Quality"))
+
+    counts = Counter(buckets)
+    cls_counts = sorted(
+        cnt
+        for key, cnt in counts.items()
+        if key[0] != "KIMORE" and key[1] in ("Correct", "Error") and cnt > 0
+    )
+    if not cls_counts:
+        return torch.ones(len(buckets), dtype=torch.double)
+
+    median_count = float(cls_counts[len(cls_counts) // 2])
+    weights: list[float] = []
+    for key in buckets:
+        if key[0] == "KIMORE" or key[1] not in ("Correct", "Error"):
+            weights.append(1.0)
+        else:
+            raw_w = (median_count / max(counts[key], 1)) ** 0.5
+            weights.append(float(min(max(raw_w, 0.5), 2.5)))
+    return torch.tensor(weights, dtype=torch.double)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -327,13 +369,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "combined_mtl_v1",
-        help="Directory to save model checkpoints and logs",
+        default=PROJECT_ROOT / "artifacts" / "Model v14",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v14)",
     )
     parser.add_argument(
         "--preload",
         action="store_true",
         help="Preload datasets into memory for maximum training speed",
+    )
+    parser.add_argument(
+        "--exercise-conditioned",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Condition error & quality heads on expected exercise while keeping exercise head independent (default: True)",
+    )
+    parser.add_argument(
+        "--exercise-embed-dim",
+        type=int,
+        default=16,
+        help="Embedding dimension for exercise condition vector (default: 16)",
+    )
+    parser.add_argument(
+        "--conditioned-hidden-dim",
+        type=int,
+        default=64,
+        help="Hidden size of conditioned MLP error heads (default: 64)",
+    )
+    parser.add_argument(
+        "--condition-dropout",
+        type=float,
+        default=0.20,
+        help="Probability of dropping exercise condition to <UNK> during training (default: 0.20)",
+    )
+    parser.add_argument(
+        "--balanced-sampling",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Balance (exercise, Correct/Error) sampling with WeightedRandomSampler (default: True)",
     )
     # [BỔ SUNG MỚI]: Cấu hình góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(
@@ -407,6 +479,12 @@ def main() -> int:
         print("IRDS Dataset:     DISABLED or not found")
     print(f"Epochs:           {args.epochs} | Batch size: {args.batch_size} | Initial LR: {args.lr}")
     print(f"Pooling Strategy: {args.pooling.upper()} (Masked Global Average Pooling)")
+    print(
+        f"Conditioned MTL:  {'ENABLED' if args.exercise_conditioned else 'DISABLED'} "
+        f"(embed={args.exercise_embed_dim}, hidden={args.conditioned_hidden_dim}, "
+        f"cond_dropout={args.condition_dropout:.0%})"
+    )
+    print(f"Balanced Sample:  {'ENABLED' if args.balanced_sampling else 'DISABLED'}")
     print(f"Augmentation:     {'ENABLED' if args.augment else 'DISABLED'}")
     print(f"Task Weights:     {task_weights}")
     print(f"Output Directory: {args.output_dir}")
@@ -554,10 +632,20 @@ def main() -> int:
     )
     print(f"    * Features: {effective_input_dim} dims | Length: {target_length} frames")
 
+    train_sampler = None
+    if args.balanced_sampling and len(combined_train) > 0:
+        sample_weights = compute_balanced_sample_weights(train_parts)
+        train_sampler = WeightedRandomSampler(
+            weights=sample_weights,
+            num_samples=len(sample_weights),
+            replacement=True,
+        )
+
     train_loader = DataLoader(
         combined_train,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         collate_fn=collate_keraal_mtl,
     )
     val_loader = DataLoader(
@@ -579,24 +667,30 @@ def main() -> int:
         class_weights = compute_keraal_class_weights(cls_train_datasets)
 
     # 3. Model & Optimizer
-    # [CHỈNH SỬA / BỔ SUNG]: Khởi tạo model với input_dim=12 cho 12 góc lâm sàng
+    # [CHỈNH SỬA / BỔ SUNG]: Khởi tạo model hỗ trợ Exercise-Conditioned MTL cho các nhánh bắt lỗi
     model = KeraalSharedBackbone(
         input_dim=effective_input_dim,
         pooling=args.pooling,
+        exercise_conditioned=args.exercise_conditioned,
+        exercise_embedding_dim=args.exercise_embed_dim,
+        conditioned_hidden_size=args.conditioned_hidden_dim,
     ).to(device)
     if args.init_checkpoint is not None:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
         state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
         current_state = model.state_dict()
+        loaded_keys = 0
         for k, v in state_dict.items():
             if k in current_state:
                 if current_state[k].shape == v.shape:
                     current_state[k] = v
-                elif k.startswith("heads.") and v.shape[0] < current_state[k].shape[0]:
+                    loaded_keys += 1
+                elif k.startswith("heads.") and current_state[k].ndim == v.ndim and v.shape[0] < current_state[k].shape[0] and current_state[k].shape[1:] == v.shape[1:]:
                     # Copy overlapping classes (e.g. CTK, ELK, RTK from a 3-class checkpoint into an 8-class head)
                     current_state[k][: v.shape[0]] = v
+                    loaded_keys += 1
         model.load_state_dict(current_state)
-        print(f"[INFO] Loaded initial weights from: {args.init_checkpoint}")
+        print(f"[INFO] Loaded {loaded_keys}/{len(current_state)} weight tensors from: {args.init_checkpoint}")
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
@@ -635,6 +729,7 @@ def main() -> int:
         scheduler=scheduler,
         checkpoint_dir=args.output_dir,
         augment=args.augment,
+        condition_dropout=args.condition_dropout if args.exercise_conditioned else 0.0,
         early_stopping_patience=args.early_stopping if args.early_stopping > 0 else None,
         verbose=True,
     )
@@ -648,7 +743,7 @@ def main() -> int:
     best_model_path = args.output_dir / "best_model.pt"
     if best_model_path.is_file():
         print(f"\n--> Loading best model checkpoint: {best_model_path}")
-        model.load_state_dict(torch.load(best_model_path, map_location=device))
+        model.load_state_dict(torch.load(best_model_path, map_location=device, weights_only=True))
 
     print("\n--> Evaluating on Combined TEST Set...")
     combined_test_results = evaluate(

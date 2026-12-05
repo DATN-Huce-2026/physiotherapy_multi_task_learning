@@ -49,6 +49,9 @@ class KeraalSharedBackbone(nn.Module):
         dropout: float = 0.5,  # [CHỈNH SỬA]: Tăng dropout từ 0.4 lên 0.5 để giảm thiểu Overfitting
         pooling: str = "mean",  # "mean" (Masked Global Average Pooling) or "last"
         task_mappings: dict[str, dict[str, int]] | None = None,
+        exercise_conditioned: bool = False,
+        exercise_embedding_dim: int = 16,
+        conditioned_hidden_size: int = 64,
     ) -> None:
         super().__init__()
         # [CHỈNH SỬA]: Xác định kích thước frame đầu vào: 12 (góc) hoặc 25*3=75 (tọa độ cũ)
@@ -63,6 +66,12 @@ class KeraalSharedBackbone(nn.Module):
 
         self.pooling = pooling
         active_mappings = task_mappings or TASK_MAPPINGS
+        self.exercise_to_id: dict[str, int] = dict(active_mappings.get("exercise", EXERCISE_TO_ID))
+        self.num_exercises = len(self.exercise_to_id)
+        self.unk_exercise_id = self.num_exercises
+        self.exercise_conditioned = bool(exercise_conditioned)
+        self.exercise_embedding_dim = exercise_embedding_dim if self.exercise_conditioned else 0
+        self.conditioned_hidden_size = conditioned_hidden_size
 
         # [CHỈNH SỬA]: Lớp Linear đầu vào nhận self.input_dim (12 hoặc 75)
         self.frame_encoder = nn.Sequential(
@@ -83,27 +92,57 @@ class KeraalSharedBackbone(nn.Module):
         self.feature_dropout = nn.Dropout(dropout)
 
         shared_feature_size = recurrent_hidden_size * 2
-        self.heads = nn.ModuleDict(
-            {
-                task_name: nn.Linear(shared_feature_size, len(class_to_id))
-                for task_name, class_to_id in active_mappings.items()
-            }
-        )
+        if self.exercise_conditioned:
+            # Index 0..num_exercises-1: mã bài tập đã biết; index num_exercises: token <UNK> khi ẩn/chưa chọn bài
+            self.exercise_embedding = nn.Embedding(
+                self.num_exercises + 1,
+                exercise_embedding_dim,
+            )
+            cond_feature_size = shared_feature_size + exercise_embedding_dim
+            heads_dict: dict[str, nn.Module] = {}
+            for task_name, class_to_id in active_mappings.items():
+                if task_name == "exercise":
+                    # Nhánh dự đoán tên bài tập KHÔNG nhận exercise_embedding để tránh data leakage
+                    heads_dict[task_name] = nn.Linear(shared_feature_size, len(class_to_id))
+                else:
+                    # Các nhánh đánh giá lỗi nhận [shared_features, exercise_embedding] qua MLP phi tuyến
+                    heads_dict[task_name] = nn.Sequential(
+                        nn.Linear(cond_feature_size, conditioned_hidden_size),
+                        nn.LayerNorm(conditioned_hidden_size),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Linear(conditioned_hidden_size, len(class_to_id)),
+                    )
+            self.heads = nn.ModuleDict(heads_dict)
+            self.quality_head = nn.Sequential(
+                nn.Linear(cond_feature_size, 32),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(32, 1),
+                nn.Sigmoid(),
+            )
+        else:
+            self.heads = nn.ModuleDict(
+                {
+                    task_name: nn.Linear(shared_feature_size, len(class_to_id))
+                    for task_name, class_to_id in active_mappings.items()
+                }
+            )
+            # Quality assessment regression head (predicts normalized score in [0.0, 1.0])
+            self.quality_head = nn.Sequential(
+                nn.Linear(shared_feature_size, 32),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(32, 1),
+                nn.Sigmoid(),
+            )
 
-        # Quality assessment regression head (predicts normalized score in [0.0, 1.0])
-        self.quality_head = nn.Sequential(
-            nn.Linear(shared_feature_size, 32),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(32, 1),
-            nn.Sigmoid(),
-        )
-
-    def forward(
+    def encode_features(
         self,
         xyz: torch.Tensor,
         lengths: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
+    ) -> torch.Tensor:
+        """Encode sequence frames into pooled shared temporal features [batch, 2 * hidden_size]."""
         # [CHỈNH SỬA]: Hỗ trợ cả tensor 3D [batch, time, 12] (12 góc) lẫn 4D [batch, time, 25, 3] (tọa độ cũ)
         if xyz.ndim == 3:
             # Dạng mới: [batch_size, time_steps, input_dim] (ví dụ [batch, 90, 12])
@@ -167,18 +206,71 @@ class KeraalSharedBackbone(nn.Module):
             masked_outputs = gru_outputs * time_mask
             summed = masked_outputs.sum(dim=1)
             pooled_features = summed / lengths.unsqueeze(1).clamp(min=1).to(dtype=summed.dtype)
-            shared_features = self.feature_dropout(pooled_features)
-        else:
-            # Fallback: concatenate the final forward and backward summaries
-            shared_features = torch.cat(
-                (final_hidden[-2], final_hidden[-1]),
-                dim=1,
-            )
-            shared_features = self.feature_dropout(shared_features)
+            return self.feature_dropout(pooled_features)
 
-        outputs = {
-            task_name: head(shared_features)
-            for task_name, head in self.heads.items()
-        }
-        outputs["quality"] = self.quality_head(shared_features).squeeze(-1)
+        # Fallback: concatenate the final forward and backward summaries
+        shared_features = torch.cat(
+            (final_hidden[-2], final_hidden[-1]),
+            dim=1,
+        )
+        return self.feature_dropout(shared_features)
+
+    def predict_heads(
+        self,
+        shared_features: torch.Tensor,
+        exercise_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute task logits and quality score from shared_features.
+
+        When ``exercise_conditioned=True``, ``heads['exercise']`` still uses
+        only ``shared_features``, while error and quality heads concatenate the
+        embedding of ``exercise_ids`` (or ``unk_exercise_id`` if omitted / < 0).
+        """
+        if not self.exercise_conditioned:
+            outputs = {
+                task_name: head(shared_features)
+                for task_name, head in self.heads.items()
+            }
+            outputs["quality"] = self.quality_head(shared_features).squeeze(-1)
+            return outputs
+
+        batch_size = shared_features.shape[0]
+        device = shared_features.device
+        if exercise_ids is None:
+            cond_ids = torch.full(
+                (batch_size,),
+                self.unk_exercise_id,
+                dtype=torch.long,
+                device=device,
+            )
+        else:
+            if exercise_ids.ndim != 1 or exercise_ids.shape[0] != batch_size:
+                raise ValueError("exercise_ids must have shape [batch]")
+            raw_ids = exercise_ids.to(device=device, dtype=torch.long)
+            invalid = (raw_ids < 0) | (raw_ids > self.unk_exercise_id)
+            cond_ids = torch.where(
+                invalid,
+                torch.full_like(raw_ids, self.unk_exercise_id),
+                raw_ids,
+            )
+
+        ex_emb = self.exercise_embedding(cond_ids)
+        cond_features = torch.cat((shared_features, ex_emb), dim=-1)
+
+        outputs: dict[str, torch.Tensor] = {}
+        for task_name, head in self.heads.items():
+            if task_name == "exercise":
+                outputs[task_name] = head(shared_features)
+            else:
+                outputs[task_name] = head(cond_features)
+        outputs["quality"] = self.quality_head(cond_features).squeeze(-1)
         return outputs
+
+    def forward(
+        self,
+        xyz: torch.Tensor,
+        lengths: torch.Tensor,
+        exercise_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        shared_features = self.encode_features(xyz, lengths)
+        return self.predict_heads(shared_features, exercise_ids=exercise_ids)

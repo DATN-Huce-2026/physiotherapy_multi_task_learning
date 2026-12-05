@@ -185,21 +185,36 @@ class TestAssess(unittest.TestCase):
         self.assertEqual(result["expected_exercise"], "CTK")
         self.assertIsNotNone(result["error"])
         self.assertEqual(result["error"]["error_type"], "WrongExercise")
-        self.assertTrue(any("CTK" in warning for warning in result["warnings"]))
+        self.assertIn("CTK", result["error"]["message"])
+        self.assertEqual(result["warnings"], [])
 
-    def test_canh_bao_sai_khi_do_tin_cay_bai_tap_thap(self):
+    def test_khong_cham_khi_do_tin_cay_bai_tap_thap(self):
         result = assess(
             probabilities(exercise=[0.4, 0.35, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
             expected_exercise="CTK",
         )
-        self.assertEqual(result["verdict"], "SAI")
-        self.assertIs(result["passed"], False)
-        self.assertEqual(result["score"], 0.0)
-        self.assertEqual(result["grade"], "Kém")
-        self.assertEqual(result["failure_reason"], "unknown_exercise")
-        self.assertIsNotNone(result["error"])
-        self.assertEqual(result["error"]["error_type"], "UnknownExercise")
-        self.assertTrue(any("không khớp" in warning for warning in result["warnings"]))
+        self.assertEqual(result["verdict"], "CHƯA ĐỦ TIN CẬY")
+        self.assertIsNone(result["passed"])
+        self.assertIsNone(result["score"])
+        self.assertIsNone(result["grade"])
+        self.assertIsNone(result["correctness"])
+        self.assertEqual(result["failure_reason"], "low_exercise_confidence")
+        self.assertIsNone(result["error"])
+        self.assertEqual(len(result["warnings"]), 1)
+
+    def test_uncertain_elk_does_not_prove_wrong_intelli_exercise(self):
+        for expected in (None, "SFL", "SFR", "SAL", "SAR", "SFE"):
+            with self.subTest(expected=expected):
+                result = assess(
+                    probabilities(exercise=[0.02, 0.48, 0.02, 0.30, 0.05, 0.05, 0.04, 0.04]),
+                    expected_exercise=expected,
+                )
+                self.assertIsNone(result["passed"])
+                self.assertIsNone(result["error"])
+                self.assertIsNone(result["score"])
+                self.assertEqual(result["failure_reason"], "low_exercise_confidence")
+                self.assertEqual(result["expected_exercise"], expected)
+                self.assertIn("48%", result["warnings"][0])
 
     def test_cham_bai_tap_intelli_rehab_theo_phuong_phap_2(self):
         result = assess(
@@ -220,6 +235,102 @@ class TestAssess(unittest.TestCase):
         self.assertEqual(result["error"]["error_type"], "Error1")
         self.assertEqual(result["error"]["body_part"], "LeftArm")
         self.assertIn("vai trái", result["error"]["description"])
+
+    def test_selected_elk_reports_three_errors_despite_wrong_or_uncertain_recognition(self):
+        descriptions = (
+            "Tay đối diện không giữ dọc theo thân",
+            "Thân chưa nghiêng đủ",
+            "Tay phía trên chưa gập đúng",
+        )
+        for exercise_probs in (
+            [0.9, 0.05, 0.05, 0, 0, 0, 0, 0],  # confident CTK
+            [0.4, 0.35, 0.25, 0, 0, 0, 0, 0],  # uncertain CTK
+            [0.3, 0.4, 0.3, 0, 0, 0, 0, 0],  # uncertain ELK
+        ):
+            for error_index, description in enumerate(descriptions, start=1):
+                with self.subTest(exercise=exercise_probs, error=error_index):
+                    error_class = [0.05] * 4
+                    error_class[error_index] = 0.85
+                    error_type = [0.05] * 5
+                    error_type[error_index] = 0.8
+                    probs = probabilities(
+                        exercise=exercise_probs,
+                        exercise_error_class=error_class,
+                        error_type=error_type,
+                        global_evaluation=[0.05, 0.85, 0.05, 0.05],
+                        severity=[0.1, 0.9],
+                    )
+                    original = {key: value.copy() for key, value in probs.items()}
+                    result = assess(probs, expected_exercise="ELK", exercise_mode="selected")
+                    self.assertEqual(result["exercise"], "ELK")
+                    self.assertEqual(result["exercise_mode"], "selected")
+                    self.assertEqual(result["expected_exercise"], "ELK")
+                    self.assertEqual(result["exercise_confidence"], exercise_probs[1])
+                    prediction = result["head_predictions"]["exercise"]
+                    self.assertEqual(result["predicted_exercise"], prediction["label"])
+                    self.assertEqual(result["predicted_exercise_confidence"], max(exercise_probs))
+                    self.assertFalse(result["passed"])
+                    self.assertIsNotNone(result["score"])
+                    self.assertNotIn("failure_reason", result)
+                    self.assertEqual(result["error"]["error_type"], f"Error{error_index}")
+                    self.assertEqual(result["error"]["description"], description)
+                    self.assertIn("tham khảo", result["warnings"][0])
+                    # Selected ELK must use the same calibration as recognized ELK.
+                    reference = assess(probabilities(
+                        **{**probs, "exercise": [0.05, 0.9, 0.05, 0, 0, 0, 0, 0]}
+                    ), expected_exercise="ELK")
+                    self.assertEqual(result["error"], reference["error"])
+                    self.assertEqual(result["score"], reference["score"])
+                    for task in probs:
+                        np.testing.assert_array_equal(probs[task], original[task])
+
+    def test_selected_exercise_does_not_force_an_error(self):
+        result = assess(probabilities(), expected_exercise="ELK", exercise_mode="selected")
+        self.assertTrue(result["passed"])
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["predicted_exercise"], "CTK")
+        self.assertTrue(result["warnings"])
+
+    def test_invalid_exercise_selection(self):
+        for options in (
+            {"exercise_mode": "selected"},
+            {"exercise_mode": "unknown"},
+            {"expected_exercise": "unknown"},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                assess(probabilities(), **options)
+
+    def test_conditioned_elk_error_not_blocked_when_motion_resembles_sfl(self):
+        # Tập ELK mắc Error1 khiến nhánh exercise đoán nhầm sang SFL (75% < ngưỡng 88%)
+        probs = probabilities(
+            exercise=[0.01, 0.02, 0.02, 0.75, 0.05, 0.05, 0.05, 0.05],  # SFL 75%
+            exercise_error_class=[0.05, 0.80, 0.10, 0.05],  # Error1
+            global_evaluation=[0.05, 0.85, 0.05, 0.05],  # Incorrect
+            error_type=[0.05, 0.80, 0.05, 0.05, 0.05],  # Error1
+            severity=[0.20, 0.80],  # LargeError
+            body_part=[0.10, 0.10, 0.70, 0.10],  # RightArm
+        )
+        result = assess(probs, expected_exercise="ELK", conditioned=True)
+        self.assertTrue(result["conditioned"])
+        self.assertEqual(result["exercise"], "ELK")
+        self.assertEqual(result["predicted_exercise"], "SFL")
+        self.assertEqual(result["verdict"], "SAI")
+        self.assertFalse(result["passed"])
+        self.assertNotIn("failure_reason", result)
+        self.assertEqual(result["error"]["error_type"], "Error1")
+        self.assertEqual(result["error"]["description"], "Tay đối diện không giữ dọc theo thân")
+        self.assertTrue(any("SFL" in w for w in result["warnings"]))
+
+    def test_conditioned_verify_still_catches_obvious_wrong_exercise(self):
+        # Giao bài ELK nhưng người tập làm động tác SFE rõ rệt (93% >= 88%)
+        probs = probabilities(
+            exercise=[0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.93],
+        )
+        result = assess(probs, expected_exercise="ELK", conditioned=True)
+        self.assertEqual(result["verdict"], "SAI")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["failure_reason"], "exercise_mismatch")
+        self.assertEqual(result["error"]["error_type"], "WrongExercise")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from rehab_mtl.training.engine import evaluate, fit
 
 CHECKPOINT = Path(__file__).resolve().parents[2] / "artifacts" / "model_v6" / "best_model.pt"
 MODEL_V12 = Path(__file__).resolve().parents[2] / "artifacts" / "Model v12" / "best_model.pt"
+MODEL_V14 = Path(__file__).resolve().parents[2] / "artifacts" / "Model v14" / "best_model.pt"
 
 
 @unittest.skipUnless(CHECKPOINT.is_file(), "cần artifacts/model_v6/best_model.pt")
@@ -125,6 +126,94 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
         self.assertIn("exercise", metrics["task_accuracies"])
         self.assertIn("error_type", metrics["task_accuracies"])
         self.assertIn("quality", metrics["task_mae"])
+
+    @unittest.skipUnless(MODEL_V14.is_file(), "cần artifacts/Model v14/best_model.pt")
+    def test_load_model_v14_backward_compatible(self):
+        model = load_model(MODEL_V14)
+        self.assertTrue(model.exercise_conditioned)
+        self.assertFalse(model.use_error_branch)
+        seq = np.random.default_rng(5).uniform(0.1, 2.0, size=(90, 12)).astype(np.float32)
+        probs, quality = predict(model, seq, expected_exercise="ELK")
+        self.assertEqual(len(probs["exercise"]), 8)
+        self.assertIsNotNone(quality)
+
+    @unittest.skipUnless(MODEL_V12.is_file(), "cần artifacts/Model v12/best_model.pt")
+    def test_frozen_backbone_preserves_model_v12_exercise_predictions_exactly(self):
+        v12 = load_model(MODEL_V12)
+        torch.manual_seed(99)
+        v15 = KeraalSharedBackbone(
+            input_dim=12,
+            exercise_conditioned=True,
+            use_error_branch=True,
+            error_hidden_size=48,
+        )
+        v12_state = torch.load(MODEL_V12, map_location="cpu", weights_only=True)
+        cur_state = v15.state_dict()
+        for k, val in v12_state.items():
+            if k in cur_state and cur_state[k].shape == val.shape:
+                cur_state[k] = val
+        v15.load_state_dict(cur_state)
+        v15.set_freeze_exercise_backbone(True)
+
+        optimizer = torch.optim.AdamW(
+            [p for p in v15.parameters() if p.requires_grad],
+            lr=1e-3,
+            weight_decay=5e-4,
+        )
+        batch = {
+            "xyz": torch.rand(4, 90, 12),
+            "lengths": torch.tensor([90, 90, 90, 90], dtype=torch.long),
+            "target_ids": {
+                "exercise": torch.tensor([1, 6, 3, 0], dtype=torch.long),
+                "exercise_error_class": torch.tensor([2, 1, 0, 0], dtype=torch.long),
+                "global_evaluation": torch.tensor([1, 1, 0, 0], dtype=torch.long),
+                "error_type": torch.tensor([2, 1, 0, 0], dtype=torch.long),
+                "severity": torch.tensor([1, 0, 0, 0], dtype=torch.long),
+                "body_part": torch.tensor([0, 2, 3, 0], dtype=torch.long),
+            },
+            "target_masks": {
+                "exercise": torch.tensor([True, True, True, False]),
+                "exercise_error_class": torch.tensor([True, True, True, False]),
+                "global_evaluation": torch.tensor([True, True, True, False]),
+                "error_type": torch.tensor([True, True, True, False]),
+                "severity": torch.tensor([True, True, False, False]),
+                "body_part": torch.tensor([True, True, False, False]),
+                "quality": torch.tensor([False, True, True, True]),
+            },
+            "regression_targets": {
+                "quality": torch.tensor([0.0, 0.4, 0.92, 0.8], dtype=torch.float32),
+            },
+        }
+        pecw = {"global_evaluation": torch.ones((8, 4), dtype=torch.float32)}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit(
+                v15,
+                [batch],
+                [batch],
+                optimizer,
+                epochs=3,
+                device="cpu",
+                task_weights={"global_evaluation": 1.2, "error_type": 1.2, "quality": 1.0},
+                per_exercise_class_weights=pecw,
+                checkpoint_dir=tmpdir,
+                verbose=False,
+            )
+            reloaded = load_model(Path(tmpdir) / "best_model.pt")
+
+        self.assertTrue(reloaded.exercise_conditioned)
+        self.assertTrue(reloaded.use_error_branch)
+        seq = np.random.default_rng(123).uniform(0.2, 2.5, size=(90, 12)).astype(np.float32)
+        probs_v12, _ = predict(v12, seq)
+        probs_v15_elk, _ = predict(reloaded, seq, expected_exercise="ELK")
+        probs_v15_sar, _ = predict(reloaded, seq, expected_exercise="SAR")
+
+        # Đảm bảo 100% xác suất nhận diện bài tập sau khi train giống hệt Model v12!
+        np.testing.assert_allclose(probs_v12["exercise"], probs_v15_elk["exercise"], atol=1e-6)
+        np.testing.assert_allclose(probs_v12["exercise"], probs_v15_sar["exercise"], atol=1e-6)
+        self.assertFalse(
+            np.allclose(probs_v15_elk["global_evaluation"], probs_v15_sar["global_evaluation"], atol=1e-5)
+        )
 
 
 if __name__ == "__main__":

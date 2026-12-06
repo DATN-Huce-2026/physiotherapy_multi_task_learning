@@ -52,6 +52,49 @@ EXERCISE_PRIOR_CALIBRATION: dict[str, dict[str, tuple[float, ...]]] = {
     },
 }
 
+# Ánh xạ lỗi sinh cơ học khi người tập thực hiện bài được giao (expected) sai kỹ thuật
+# khiến hình thái chuyển động bị biến dạng sang một bài tập liên quan (predicted).
+# Các cặp không thuộc bảng này (khác hẳn nhóm cơ/động tác) sẽ bị bắt lỗi WrongExercise.
+CROSS_EXERCISE_BIOMECHANICAL_MAP: dict[tuple[str, str], tuple[str, str]] = {
+    # ELK (Kéo giãn bên): tay đối diện di chuyển / thiếu nghiêng thân / tay trên duỗi ngang không gập
+    ("ELK", "SFL"): ("Error1", "Spine"),
+    ("ELK", "SFR"): ("Error1", "Spine"),
+    ("ELK", "SAL"): ("Error3", "LeftArm"),
+    ("ELK", "SAR"): ("Error3", "RightArm"),
+    ("ELK", "RTK"): ("Error2", "Spine"),
+    # RTK (Xoay thân): thân bị nghiêng sang bên thay vì giữ thẳng trục xoay
+    ("RTK", "ELK"): ("Error3", "Spine"),
+    # Nhóm nâng/dang 1 vai (SAL/SAR/SFL/SFR) nhưng nghiêng thân mình bù trừ -> giống ELK
+    ("SAL", "ELK"): ("Error2", "Spine"),
+    ("SAR", "ELK"): ("Error2", "Spine"),
+    ("SFL", "ELK"): ("Error2", "Spine"),
+    ("SFR", "ELK"): ("Error2", "Spine"),
+    # Nhóm nâng/dang 1 vai nhưng nhấc luôn cả tay đối diện -> giống bài 2 tay (SFE / CTK)
+    ("SFL", "SFE"): ("Error3", "BothArms"),
+    ("SFR", "SFE"): ("Error3", "BothArms"),
+    ("SAL", "SFE"): ("Error3", "BothArms"),
+    ("SAR", "SFE"): ("Error3", "BothArms"),
+    ("SFL", "CTK"): ("Error3", "BothArms"),
+    ("SFR", "CTK"): ("Error3", "BothArms"),
+    # Nhóm nâng/dang 1 vai nhưng di chuyển nhầm tay đối diện
+    ("SFL", "SFR"): ("Error3", "LeftArm"),
+    ("SFR", "SFL"): ("Error3", "RightArm"),
+    ("SAL", "SAR"): ("Error3", "LeftArm"),
+    ("SAR", "SAL"): ("Error3", "RightArm"),
+    # Nâng vai trước vs dang vai ngang cùng bên (sai mặt phẳng/biên độ nâng vai)
+    ("SFL", "SAL"): ("Error1", "LeftArm"),
+    ("SAL", "SFL"): ("Error1", "LeftArm"),
+    ("SFR", "SAR"): ("Error1", "RightArm"),
+    ("SAR", "SFR"): ("Error1", "RightArm"),
+    # SFE (Đan 2 tay nâng cao) nhưng hai tay nâng không đều / lệch thân
+    ("SFE", "SFL"): ("Error3", "BothArms"),
+    ("SFE", "SFR"): ("Error3", "BothArms"),
+    ("SFE", "SAL"): ("Error3", "BothArms"),
+    ("SFE", "SAR"): ("Error3", "BothArms"),
+    ("SFE", "ELK"): ("Error2", "Spine"),
+}
+MIN_CROSS_EXERCISE_MARGIN = 0.10
+
 GLOBAL_EVALUATION_VI = {
     "Correct": "Đúng",
     "Incorrect": "Sai động tác",
@@ -174,13 +217,29 @@ def assess(
         for task in TASK_LABELS
     }
 
+    cross_biomech_pair = (
+        CROSS_EXERCISE_BIOMECHANICAL_MAP.get((exercise, predicted_exercise))
+        if (use_conditioned and predicted_exercise != exercise)
+        else None
+    )
+
     if use_conditioned:
-        if (
+        is_unrelated_mismatch = (
+            exercise_mode == "verify"
+            and expected_exercise is not None
+            and predicted_exercise != expected_exercise
+            and cross_biomech_pair is None
+            and predicted_conf >= min_exercise_confidence
+        )
+        is_extreme_mismatch = (
             exercise_mode == "verify"
             and expected_exercise is not None
             and predicted_exercise != expected_exercise
             and predicted_conf >= wrong_exercise_confidence
-        ):
+            and exercise_conf < 0.02
+            and cross_biomech_pair is None
+        )
+        if is_unrelated_mismatch or is_extreme_mismatch:
             expected_name = descriptions["exercise_names"].get(expected_exercise, expected_exercise)
             message = (
                 f"Sai bài tập: hệ thống nhận diện {predicted_name} ({predicted_conf:.0%}), "
@@ -349,6 +408,52 @@ def assess(
             ),
         }
 
+    # Nếu ở chế độ có điều kiện (verify), người tập làm biến dạng động tác sang bài tập
+    # liên quan vượt quá biên độ cho phép mà các head lỗi chưa kịp bắt (vẫn báo passed=True),
+    # suy luận trực tiếp mã lỗi sinh cơ học của bài được giao.
+    if (
+        passed
+        and use_conditioned
+        and exercise_mode == "verify"
+        and cross_biomech_pair is not None
+        and (predicted_conf - exercise_conf) >= MIN_CROSS_EXERCISE_MARGIN
+    ):
+        chosen_error_code, inferred_body = cross_biomech_pair
+        chosen_description = descriptions["errors"].get(exercise, {}).get(
+            chosen_error_code, chosen_error_code
+        )
+        deviation_gap = float(predicted_conf - exercise_conf)
+        inferred_err_conf = round(float(np.clip(max(error_conf, predicted_conf), 0.45, 0.95)), 4)
+        inferred_body_idx = TASK_LABELS["body_part"].index(inferred_body)
+        inferred_body_conf = round(
+            float(max(probs["body_part"][inferred_body_idx], predicted_conf)), 4
+        )
+        inferred_severity = "LargeError" if deviation_gap >= 0.30 else severity
+        inferred_sev_idx = TASK_LABELS["severity"].index(inferred_severity)
+        inferred_sev_conf = round(
+            float(max(probs["severity"][inferred_sev_idx], 0.55 + 0.35 * deviation_gap)), 4
+        )
+        inferred_sev_conf = min(inferred_sev_conf, 0.95)
+
+        passed = False
+        is_lenient_pass = False
+        correctness = min(correctness, round(100.0 * float(exercise_conf), 1))
+        error_info = {
+            "reason": "Incorrect",
+            "error_type": chosen_error_code,
+            "error_type_confidence": inferred_err_conf,
+            "description": chosen_description,
+            "body_part": inferred_body,
+            "body_part_confidence": inferred_body_conf,
+            "severity": inferred_severity,
+            "severity_confidence": inferred_sev_conf,
+            "message": (
+                f"{GLOBAL_EVALUATION_VI['Incorrect']}: {chosen_description} "
+                f"({inferred_err_conf:.0%}) - bộ phận: "
+                f"{BODY_PART_VI[inferred_body]} ({inferred_body_conf:.0%}) - mức độ: "
+                f"{SEVERITY_VI[inferred_severity]} ({inferred_sev_conf:.0%})"
+            ),
+        }
     # Tính điểm phân loại
     if scoring_mode == "penalty":
         if passed and not is_lenient_pass:

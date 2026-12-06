@@ -110,7 +110,11 @@ def compute_keraal_class_weights(
             cnt = counts.get(c, 0)
             if cnt > 0:
                 raw_w = (total_samples / (max(1, active_classes) * cnt)) ** 0.35
-                if c == 0 and task_name in ("global_evaluation", "exercise_error_class", "error_type"):
+                if (
+                    c == 0
+                    and task_name in ("global_evaluation", "exercise_error_class", "error_type")
+                    and counts.get(0, 0) < counts.get(1, 0)
+                ):
                     raw_w *= 1.25
                 w = min(raw_w, max_weight)
             else:
@@ -126,7 +130,70 @@ def compute_keraal_class_weights(
     return computed
 
 
-def compute_balanced_sample_weights(train_parts: list[Any]) -> torch.Tensor:
+def compute_per_exercise_class_weights(
+    train_datasets: KeraalMTLDataset | list[Any] | tuple[Any, ...],
+    *,
+    tasks: tuple[str, ...] = ("global_evaluation", "exercise_error_class", "error_type"),
+    min_weight: float = 0.60,
+    max_weight: float = 2.20,
+) -> dict[str, torch.Tensor]:
+    """Tính ma trận trọng số loss [num_exercises, num_classes] cân bằng Đúng/Sai riêng cho từng bài tập.
+
+    Giúp các nhánh lỗi có điều kiện không bị thiên lệch theo tỉ lệ nhãn cục bộ của từng bài
+    (ví dụ SAR/SAL có nhiều mẫu Correct, ELK có nhiều mẫu Incorrect) mà không cần thay đổi DataLoader.
+    """
+    datasets = (
+        list(train_datasets)
+        if isinstance(train_datasets, (list, tuple))
+        else [train_datasets]
+    )
+    task_mappings = getattr(datasets[0], "task_mappings", TASK_MAPPINGS)
+    ex_map = task_mappings["exercise"]
+    num_exercises = len(ex_map)
+
+    result: dict[str, torch.Tensor] = {}
+    for task_name in tasks:
+        if task_name not in task_mappings:
+            continue
+        cls_map = task_mappings[task_name]
+        num_classes = len(cls_map)
+        matrix = torch.ones((num_exercises, num_classes), dtype=torch.float32)
+
+        per_ex_counts: dict[int, Counter[int]] = {e: Counter() for e in range(num_exercises)}
+        for ds in datasets:
+            target_rows = getattr(ds, "target_rows", {})
+            sample_ids = getattr(ds, "sample_ids", [])
+            for sid in sample_ids:
+                row = target_rows.get(sid, {})
+                if row.get("exercise_mask") == "true" and row.get(f"{task_name}_mask") == "true":
+                    ex_raw = row.get("exercise_target")
+                    cls_raw = row.get(f"{task_name}_target")
+                    if ex_raw in ex_map and cls_raw in cls_map:
+                        per_ex_counts[ex_map[ex_raw]][cls_map[cls_raw]] += 1
+
+        for ex_id, counts in per_ex_counts.items():
+            total_ex = sum(counts.values())
+            if total_ex == 0:
+                continue
+            active_c = sum(1 for c in range(num_classes) if counts.get(c, 0) > 0)
+            row_w = torch.ones(num_classes, dtype=torch.float32)
+            active_mask = torch.zeros(num_classes, dtype=torch.bool)
+            for c in range(num_classes):
+                cnt = counts.get(c, 0)
+                if cnt > 0:
+                    raw = (total_ex / (max(1, active_c) * cnt)) ** 0.45
+                    row_w[c] = float(min(max(raw, min_weight), max_weight))
+                    active_mask[c] = True
+            if active_mask.any():
+                mean_active = row_w[active_mask].mean()
+                if mean_active > 0:
+                    row_w[active_mask] = row_w[active_mask] / mean_active
+            matrix[ex_id] = row_w
+        result[task_name] = matrix
+    return result
+
+
+def compute_balanced_sample_weights(train_parts: list[Any]) -> list[float]:
     """Tính trọng số lấy mẫu cân bằng theo từng cặp (bài tập, Correct/Error).
 
     Giúp ngăn các nhánh lỗi có điều kiện (Exercise-Conditioned) học lệch theo tỉ lệ
@@ -155,7 +222,7 @@ def compute_balanced_sample_weights(train_parts: list[Any]) -> torch.Tensor:
         if key[0] != "KIMORE" and key[1] in ("Correct", "Error") and cnt > 0
     )
     if not cls_counts:
-        return torch.ones(len(buckets), dtype=torch.double)
+        return [1.0] * len(buckets)
 
     median_count = float(cls_counts[len(cls_counts) // 2])
     weights: list[float] = []
@@ -165,7 +232,7 @@ def compute_balanced_sample_weights(train_parts: list[Any]) -> torch.Tensor:
         else:
             raw_w = (median_count / max(counts[key], 1)) ** 0.5
             weights.append(float(min(max(raw_w, 0.5), 2.5)))
-    return torch.tensor(weights, dtype=torch.double)
+    return weights
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -369,8 +436,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v14",
-        help="Directory to save model checkpoints and logs (default: artifacts/Model v14)",
+        default=PROJECT_ROOT / "artifacts" / "Model v15",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v15)",
     )
     parser.add_argument(
         "--preload",
@@ -382,6 +449,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Condition error & quality heads on expected exercise while keeping exercise head independent (default: True)",
+    )
+    parser.add_argument(
+        "--use-error-branch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Add dedicated temporal error BiGRU branch alongside shared backbone (default: True)",
+    )
+    parser.add_argument(
+        "--error-hidden-dim",
+        type=int,
+        default=48,
+        help="Hidden size of dedicated temporal error BiGRU branch (default: 48)",
+    )
+    parser.add_argument(
+        "--freeze-exercise-backbone",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Freeze frame_encoder, shared BiGRU, and heads.exercise loaded from --init-checkpoint to preserve recognition 100%%",
     )
     parser.add_argument(
         "--exercise-embed-dim",
@@ -404,8 +489,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--balanced-sampling",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Balance (exercise, Correct/Error) sampling with WeightedRandomSampler (default: True)",
+        default=False,
+        help="Balance sampling with WeightedRandomSampler (default: False; per-exercise loss weights are used instead)",
     )
     # [BỔ SUNG MỚI]: Cấu hình góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(
@@ -430,6 +515,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_arg_parser().parse_args()
+    if args.freeze_exercise_backbone and args.init_checkpoint is None:
+        raise SystemExit(
+            "Lỗi: Cần truyền --init-checkpoint (ví dụ Model v12/best_model.pt) khi bật --freeze-exercise-backbone."
+        )
     device = torch.device(args.device)
     task_weights = _parse_task_weights(args.task_weights)
 
@@ -481,7 +570,8 @@ def main() -> int:
     print(f"Pooling Strategy: {args.pooling.upper()} (Masked Global Average Pooling)")
     print(
         f"Conditioned MTL:  {'ENABLED' if args.exercise_conditioned else 'DISABLED'} "
-        f"(embed={args.exercise_embed_dim}, hidden={args.conditioned_hidden_dim}, "
+        f"(error_branch={'ON' if (args.exercise_conditioned and args.use_error_branch) else 'OFF'}, "
+        f"freeze_ex={'ON' if args.freeze_exercise_backbone else 'OFF'}, "
         f"cond_dropout={args.condition_dropout:.0%})"
     )
     print(f"Balanced Sample:  {'ENABLED' if args.balanced_sampling else 'DISABLED'}")
@@ -673,36 +763,60 @@ def main() -> int:
 
     # Class weights for KERAAL + IntelliRehabDS classification tasks
     class_weights = None
+    per_exercise_class_weights = None
     if args.use_class_weights:
         class_weights = compute_keraal_class_weights(cls_train_datasets)
+        if args.exercise_conditioned:
+            per_exercise_class_weights = compute_per_exercise_class_weights(cls_train_datasets)
 
     # 3. Model & Optimizer
-    # [CHỈNH SỬA / BỔ SUNG]: Khởi tạo model hỗ trợ Exercise-Conditioned MTL cho các nhánh bắt lỗi
     model = KeraalSharedBackbone(
         input_dim=effective_input_dim,
         pooling=args.pooling,
         exercise_conditioned=args.exercise_conditioned,
         exercise_embedding_dim=args.exercise_embed_dim,
         conditioned_hidden_size=args.conditioned_hidden_dim,
+        use_error_branch=bool(args.exercise_conditioned and args.use_error_branch),
+        error_hidden_size=args.error_hidden_dim,
     ).to(device)
     if args.init_checkpoint is not None:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
         state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
         current_state = model.state_dict()
-        loaded_keys = 0
+        loaded_keys: set[str] = set()
         for k, v in state_dict.items():
             if k in current_state:
                 if current_state[k].shape == v.shape:
                     current_state[k] = v
-                    loaded_keys += 1
+                    loaded_keys.add(k)
                 elif k.startswith("heads.") and current_state[k].ndim == v.ndim and v.shape[0] < current_state[k].shape[0] and current_state[k].shape[1:] == v.shape[1:]:
                     # Copy overlapping classes (e.g. CTK, ELK, RTK from a 3-class checkpoint into an 8-class head)
                     current_state[k][: v.shape[0]] = v
-                    loaded_keys += 1
+                    loaded_keys.add(k)
+        if args.freeze_exercise_backbone:
+            required_prefixes = ("frame_encoder.", "shared_temporal_backbone.", "heads.exercise.")
+            missing_frozen = [
+                k for k in current_state if k.startswith(required_prefixes) and k not in loaded_keys
+            ]
+            if missing_frozen:
+                raise RuntimeError(
+                    f"Checkpoint {args.init_checkpoint} thiếu trọng số nhận diện cần đóng băng: {missing_frozen}"
+                )
         model.load_state_dict(current_state)
-        print(f"[INFO] Loaded {loaded_keys}/{len(current_state)} weight tensors from: {args.init_checkpoint}")
+        print(f"[INFO] Loaded {len(loaded_keys)}/{len(current_state)} weight tensors from: {args.init_checkpoint}")
+
+    if args.freeze_exercise_backbone:
+        model.set_freeze_exercise_backbone(True)
+        frozen_params = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+        trainable_params_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(
+            f"[INFO] Frozen exercise recognition branch ({frozen_params:,} params frozen | "
+            f"{trainable_params_count:,} params trainable for multi-task error & quality)"
+        )
+
+    trainable_parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        trainable_parameters,
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
@@ -725,6 +839,12 @@ def main() -> int:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Khi đóng băng nhánh nhận diện bài tập, chỉ tính train/val loss trên 6 task đang học
+    # để Early Stopping và LR Scheduler bám sát chất lượng bắt lỗi; lúc Test vẫn đánh giá đủ 7 task.
+    fit_task_weights = dict(task_weights)
+    if args.freeze_exercise_backbone:
+        fit_task_weights.pop("exercise", None)
+
     # 4. Fit Model
     print("\n--> Starting Joint Training...\n")
     history = fit(
@@ -734,8 +854,9 @@ def main() -> int:
         optimizer=optimizer,
         epochs=args.epochs,
         device=device,
-        task_weights=task_weights,
+        task_weights=fit_task_weights,
         class_weights=class_weights,
+        per_exercise_class_weights=per_exercise_class_weights,
         scheduler=scheduler,
         checkpoint_dir=args.output_dir,
         augment=args.augment,

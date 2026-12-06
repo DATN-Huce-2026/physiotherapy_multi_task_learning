@@ -155,6 +155,7 @@ def _run_epoch(
     optimizer: torch.optim.Optimizer | None,
     task_weights: Mapping[str, float] | None,
     class_weights: Mapping[str, torch.Tensor] | None = None,
+    per_exercise_class_weights: Mapping[str, torch.Tensor] | None = None,
     max_grad_norm: float | None = 1.0,
     augment: bool = False,
     condition_dropout: float = 0.0,
@@ -202,15 +203,18 @@ def _run_epoch(
                 regression_targets=regression_targets,
                 task_weights=task_weights,
                 class_weights=class_weights,
+                per_exercise_class_weights=per_exercise_class_weights,
             )
 
             if not bool(torch.isfinite(total_loss)):
                 raise FloatingPointError("multi-task loss became non-finite")
 
-            if optimizer is not None:
+            if optimizer is not None and total_loss.requires_grad:
                 total_loss.backward()
                 if max_grad_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
+                    trainable_params = [p for p in model.parameters() if p.requires_grad]
+                    if trainable_params:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm)
                 optimizer.step()
 
         total_loss_sum += float(total_loss.detach()) * batch_size
@@ -254,6 +258,7 @@ def fit(
     device: torch.device | str,
     task_weights: Mapping[str, float] | None = None,
     class_weights: Mapping[str, torch.Tensor] | None = None,
+    per_exercise_class_weights: Mapping[str, torch.Tensor] | None = None,
     scheduler: Any | None = None,
     max_grad_norm: float | None = 1.0,
     checkpoint_dir: str | Path | None = None,
@@ -300,6 +305,7 @@ def fit(
             optimizer=optimizer,
             task_weights=task_weights,
             class_weights=class_weights,
+            per_exercise_class_weights=per_exercise_class_weights,
             max_grad_norm=max_grad_norm,
             augment=augment,
             condition_dropout=condition_dropout,
@@ -311,6 +317,7 @@ def fit(
             optimizer=None,
             task_weights=task_weights,
             class_weights=class_weights,
+            per_exercise_class_weights=per_exercise_class_weights,
             max_grad_norm=None,
             augment=False,
             condition_dropout=0.0,
@@ -386,6 +393,7 @@ def evaluate(
     *,
     task_weights: Mapping[str, float] | None = None,
     class_weights: Mapping[str, torch.Tensor] | None = None,
+    per_exercise_class_weights: Mapping[str, torch.Tensor] | None = None,
     use_exercise_condition: bool = True,
 ) -> dict[str, Any]:
     """Chạy đánh giá mô hình trên tập dữ liệu (test hoặc validation), tính loss, accuracy và macro F1.
@@ -440,6 +448,7 @@ def evaluate(
             regression_targets=regression_targets,
             task_weights=task_weights,
             class_weights=class_weights,
+            per_exercise_class_weights=per_exercise_class_weights,
         )
 
         total_loss_sum += float(total_loss.detach()) * batch_size

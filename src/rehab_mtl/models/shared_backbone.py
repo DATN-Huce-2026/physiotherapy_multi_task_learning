@@ -52,6 +52,9 @@ class KeraalSharedBackbone(nn.Module):
         exercise_conditioned: bool = False,
         exercise_embedding_dim: int = 16,
         conditioned_hidden_size: int = 64,
+        use_error_branch: bool = False,
+        error_hidden_size: int = 48,
+        freeze_exercise_backbone: bool = False,
     ) -> None:
         super().__init__()
         # [CHỈNH SỬA]: Xác định kích thước frame đầu vào: 12 (góc) hoặc 25*3=75 (tọa độ cũ)
@@ -70,8 +73,11 @@ class KeraalSharedBackbone(nn.Module):
         self.num_exercises = len(self.exercise_to_id)
         self.unk_exercise_id = self.num_exercises
         self.exercise_conditioned = bool(exercise_conditioned)
+        self.use_error_branch = bool(use_error_branch and self.exercise_conditioned)
+        self.error_hidden_size = error_hidden_size if self.use_error_branch else 0
         self.exercise_embedding_dim = exercise_embedding_dim if self.exercise_conditioned else 0
         self.conditioned_hidden_size = conditioned_hidden_size
+        self.freeze_exercise_backbone = False
 
         # [CHỈNH SỬA]: Lớp Linear đầu vào nhận self.input_dim (12 hoặc 75)
         self.frame_encoder = nn.Sequential(
@@ -92,20 +98,43 @@ class KeraalSharedBackbone(nn.Module):
         self.feature_dropout = nn.Dropout(dropout)
 
         shared_feature_size = recurrent_hidden_size * 2
+        if self.use_error_branch:
+            # Nhánh trích xuất chuỗi thời gian chuyên biệt cho đánh giá lỗi & biên độ đỉnh (Mean + Max Pooling)
+            self.error_frame_encoder = nn.Sequential(
+                nn.Linear(self.input_dim, error_hidden_size),
+                nn.LayerNorm(error_hidden_size),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.error_temporal_backbone = nn.GRU(
+                input_size=error_hidden_size,
+                hidden_size=error_hidden_size,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=True,
+            )
+            self.error_proj = nn.Sequential(
+                nn.Linear(error_hidden_size * 4, conditioned_hidden_size),
+                nn.LayerNorm(conditioned_hidden_size),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+
         if self.exercise_conditioned:
             # Index 0..num_exercises-1: mã bài tập đã biết; index num_exercises: token <UNK> khi ẩn/chưa chọn bài
             self.exercise_embedding = nn.Embedding(
                 self.num_exercises + 1,
                 exercise_embedding_dim,
             )
-            cond_feature_size = shared_feature_size + exercise_embedding_dim
+            extra_error_dim = conditioned_hidden_size if self.use_error_branch else 0
+            cond_feature_size = shared_feature_size + extra_error_dim + exercise_embedding_dim
             heads_dict: dict[str, nn.Module] = {}
             for task_name, class_to_id in active_mappings.items():
                 if task_name == "exercise":
                     # Nhánh dự đoán tên bài tập KHÔNG nhận exercise_embedding để tránh data leakage
                     heads_dict[task_name] = nn.Linear(shared_feature_size, len(class_to_id))
                 else:
-                    # Các nhánh đánh giá lỗi nhận [shared_features, exercise_embedding] qua MLP phi tuyến
+                    # Các nhánh đánh giá lỗi nhận [shared_features, (error_features), exercise_embedding] qua MLP phi tuyến
                     heads_dict[task_name] = nn.Sequential(
                         nn.Linear(cond_feature_size, conditioned_hidden_size),
                         nn.LayerNorm(conditioned_hidden_size),
@@ -137,23 +166,44 @@ class KeraalSharedBackbone(nn.Module):
                 nn.Sigmoid(),
             )
 
-    def encode_features(
+        if freeze_exercise_backbone:
+            self.set_freeze_exercise_backbone(True)
+
+    def set_freeze_exercise_backbone(self, freeze: bool = True) -> None:
+        """Đóng băng (hoặc mở khóa) luồng nhận diện bài tập (frame_encoder + BiGRU + heads.exercise)."""
+        self.freeze_exercise_backbone = bool(freeze)
+        req_grad = not self.freeze_exercise_backbone
+        for module in (self.frame_encoder, self.shared_temporal_backbone, self.heads["exercise"]):
+            for param in module.parameters():
+                param.requires_grad = req_grad
+        if self.freeze_exercise_backbone:
+            self.frame_encoder.eval()
+            self.shared_temporal_backbone.eval()
+            self.feature_dropout.eval()
+            self.heads["exercise"].eval()
+
+    def train(self, mode: bool = True) -> KeraalSharedBackbone:
+        super().train(mode)
+        if self.freeze_exercise_backbone:
+            self.frame_encoder.eval()
+            self.shared_temporal_backbone.eval()
+            self.feature_dropout.eval()
+            self.heads["exercise"].eval()
+        return self
+
+    def _validate_sequence(
         self,
         xyz: torch.Tensor,
         lengths: torch.Tensor,
-    ) -> torch.Tensor:
-        """Encode sequence frames into pooled shared temporal features [batch, 2 * hidden_size]."""
-        # [CHỈNH SỬA]: Hỗ trợ cả tensor 3D [batch, time, 12] (12 góc) lẫn 4D [batch, time, 25, 3] (tọa độ cũ)
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
         if xyz.ndim == 3:
-            # Dạng mới: [batch_size, time_steps, input_dim] (ví dụ [batch, 90, 12])
             batch_size, padded_time, feat_dim = xyz.shape
             if feat_dim != self.input_dim:
                 raise ValueError(
                     f"Frame feature dim is {feat_dim}, expected input_dim={self.input_dim}"
                 )
-            frame_features = xyz
+            raw_frames = xyz
         elif xyz.ndim == 4:
-            # Dạng cũ: [batch_size, time_steps, joints, coordinates]
             batch_size, padded_time, joint_count, coordinate_count = xyz.shape
             if self.num_joints is not None and self.coordinates_per_joint is not None:
                 expected_shape = (self.num_joints, self.coordinates_per_joint)
@@ -161,10 +211,10 @@ class KeraalSharedBackbone(nn.Module):
                     raise ValueError(
                         f"xyz ends with {(joint_count, coordinate_count)}, expected {expected_shape}"
                     )
-            frame_features = xyz.reshape(batch_size, padded_time, -1)
-            if frame_features.shape[-1] != self.input_dim:
+            raw_frames = xyz.reshape(batch_size, padded_time, -1)
+            if raw_frames.shape[-1] != self.input_dim:
                 raise ValueError(
-                    f"Flattened frame feature dim is {frame_features.shape[-1]}, "
+                    f"Flattened frame feature dim is {raw_frames.shape[-1]}, "
                     f"expected input_dim={self.input_dim}"
                 )
         else:
@@ -179,11 +229,17 @@ class KeraalSharedBackbone(nn.Module):
             raise ValueError("every sequence length must be at least 1")
         if bool((lengths_cpu > padded_time).any()):
             raise ValueError("a sequence length cannot exceed the padded time size")
+        return raw_frames, lengths_cpu, batch_size, padded_time
 
-        # [CHỈNH SỬA]: Đưa qua frame_encoder để ánh xạ từ input_dim sang frame_embedding_size (64)
-        frame_features = self.frame_encoder(frame_features)
+    def encode_features(
+        self,
+        xyz: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode sequence frames into pooled shared temporal features [batch, 2 * hidden_size]."""
+        raw_frames, lengths_cpu, _, padded_time = self._validate_sequence(xyz, lengths)
+        frame_features = self.frame_encoder(raw_frames)
 
-        # Packing tells the GRU to ignore padded frames in each sequence.
         packed_features = pack_padded_sequence(
             frame_features,
             lengths_cpu,
@@ -193,14 +249,11 @@ class KeraalSharedBackbone(nn.Module):
         packed_outputs, final_hidden = self.shared_temporal_backbone(packed_features)
 
         if self.pooling == "mean":
-            # Unpack GRU sequence outputs: [batch, padded_time, 2 * hidden_size]
             gru_outputs, _ = pad_packed_sequence(
                 packed_outputs,
                 batch_first=True,
                 total_length=padded_time,
             )
-
-            # Masked Global Average Pooling across valid frames (ignoring zero pads)
             time_indices = torch.arange(padded_time, device=xyz.device).unsqueeze(0)
             time_mask = (time_indices < lengths.unsqueeze(1)).unsqueeze(-1)
             masked_outputs = gru_outputs * time_mask
@@ -208,23 +261,54 @@ class KeraalSharedBackbone(nn.Module):
             pooled_features = summed / lengths.unsqueeze(1).clamp(min=1).to(dtype=summed.dtype)
             return self.feature_dropout(pooled_features)
 
-        # Fallback: concatenate the final forward and backward summaries
         shared_features = torch.cat(
             (final_hidden[-2], final_hidden[-1]),
             dim=1,
         )
         return self.feature_dropout(shared_features)
 
+    def encode_error_features(
+        self,
+        xyz: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode sequence frames via dedicated error BiGRU with Masked Mean + Max Pooling."""
+        if not self.use_error_branch:
+            raise RuntimeError("encode_error_features called when use_error_branch=False")
+        raw_frames, lengths_cpu, _, padded_time = self._validate_sequence(xyz, lengths)
+        err_frames = self.error_frame_encoder(raw_frames)
+        packed = pack_padded_sequence(
+            err_frames,
+            lengths_cpu,
+            batch_first=True,
+            enforce_sorted=False,
+        )
+        packed_outputs, _ = self.error_temporal_backbone(packed)
+        gru_outputs, _ = pad_packed_sequence(
+            packed_outputs,
+            batch_first=True,
+            total_length=padded_time,
+        )
+        time_indices = torch.arange(padded_time, device=xyz.device).unsqueeze(0)
+        time_mask = (time_indices < lengths.unsqueeze(1)).unsqueeze(-1)
+
+        mean_pool = (gru_outputs * time_mask).sum(dim=1) / lengths.unsqueeze(1).clamp(min=1).to(
+            dtype=gru_outputs.dtype
+        )
+        max_pool = gru_outputs.masked_fill(~time_mask, -1e9).max(dim=1).values
+        return self.error_proj(torch.cat((mean_pool, max_pool), dim=-1))
+
     def predict_heads(
         self,
         shared_features: torch.Tensor,
         exercise_ids: torch.Tensor | None = None,
+        error_features: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Compute task logits and quality score from shared_features.
+        """Compute task logits and quality score from shared_features (and error_features if enabled).
 
         When ``exercise_conditioned=True``, ``heads['exercise']`` still uses
-        only ``shared_features``, while error and quality heads concatenate the
-        embedding of ``exercise_ids`` (or ``unk_exercise_id`` if omitted / < 0).
+        only ``shared_features``, while error and quality heads concatenate
+        ``error_features`` (if ``use_error_branch=True``) and the embedding of ``exercise_ids``.
         """
         if not self.exercise_conditioned:
             outputs = {
@@ -255,7 +339,13 @@ class KeraalSharedBackbone(nn.Module):
             )
 
         ex_emb = self.exercise_embedding(cond_ids)
-        cond_features = torch.cat((shared_features, ex_emb), dim=-1)
+        base_shared = shared_features.detach() if self.freeze_exercise_backbone else shared_features
+        if self.use_error_branch:
+            if error_features is None:
+                raise ValueError("error_features is required when use_error_branch=True")
+            cond_features = torch.cat((base_shared, error_features, ex_emb), dim=-1)
+        else:
+            cond_features = torch.cat((base_shared, ex_emb), dim=-1)
 
         outputs: dict[str, torch.Tensor] = {}
         for task_name, head in self.heads.items():
@@ -272,5 +362,14 @@ class KeraalSharedBackbone(nn.Module):
         lengths: torch.Tensor,
         exercise_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        shared_features = self.encode_features(xyz, lengths)
-        return self.predict_heads(shared_features, exercise_ids=exercise_ids)
+        if self.freeze_exercise_backbone:
+            with torch.no_grad():
+                shared_features = self.encode_features(xyz, lengths)
+        else:
+            shared_features = self.encode_features(xyz, lengths)
+        error_features = self.encode_error_features(xyz, lengths) if self.use_error_branch else None
+        return self.predict_heads(
+            shared_features,
+            exercise_ids=exercise_ids,
+            error_features=error_features,
+        )

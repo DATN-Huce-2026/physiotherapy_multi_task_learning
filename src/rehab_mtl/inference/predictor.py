@@ -27,6 +27,10 @@ def load_model(path: str | Path, *, pooling: str = "mean") -> KeraalSharedBackbo
         else NUM_ANGLES
     )
     is_conditioned = "exercise_embedding.weight" in state
+    use_error_branch = "error_frame_encoder.0.weight" in state
+    error_hidden_size = (
+        int(state["error_frame_encoder.0.weight"].shape[0]) if use_error_branch else 48
+    )
     exercise_embedding_dim = (
         int(state["exercise_embedding.weight"].shape[1]) if is_conditioned else 16
     )
@@ -54,6 +58,8 @@ def load_model(path: str | Path, *, pooling: str = "mean") -> KeraalSharedBackbo
         exercise_conditioned=is_conditioned,
         exercise_embedding_dim=exercise_embedding_dim,
         conditioned_hidden_size=conditioned_hidden_size,
+        use_error_branch=use_error_branch,
+        error_hidden_size=error_hidden_size,
     )
     model.load_state_dict(state)
     model.eval()
@@ -108,11 +114,20 @@ def _forward(
         return model(tensor_in, lengths)
 
     shared_features = model.encode_features(tensor_in, lengths)
+    error_features = (
+        model.encode_error_features(tensor_in, lengths)
+        if getattr(model, "use_error_branch", False)
+        else None
+    )
     device = shared_features.device
     if expected_exercise is not None:
         ex_id = model.exercise_to_id.get(expected_exercise, model.unk_exercise_id)
         cond_ids = torch.tensor([ex_id], dtype=torch.long, device=device)
-        return model.predict_heads(shared_features, exercise_ids=cond_ids)
+        return model.predict_heads(
+            shared_features,
+            exercise_ids=cond_ids,
+            error_features=error_features,
+        )
 
     # Chế độ tự nhận diện (không truyền expected_exercise):
     # Nhánh exercise dự đoán trước từ shared_features; nếu đủ tin cậy thì dùng mã đó cho nhánh lỗi.
@@ -123,7 +138,11 @@ def _forward(
         cond_ids = top_id.view(1)
     else:
         cond_ids = torch.tensor([model.unk_exercise_id], dtype=torch.long, device=device)
-    return model.predict_heads(shared_features, exercise_ids=cond_ids)
+    return model.predict_heads(
+        shared_features,
+        exercise_ids=cond_ids,
+        error_features=error_features,
+    )
 
 
 def predict(

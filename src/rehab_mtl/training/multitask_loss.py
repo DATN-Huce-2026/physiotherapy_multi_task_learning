@@ -16,6 +16,7 @@ def masked_multitask_cross_entropy(
     regression_targets: Mapping[str, torch.Tensor] | None = None,
     task_weights: Mapping[str, float] | None = None,
     class_weights: Mapping[str, torch.Tensor] | None = None,
+    per_exercise_class_weights: Mapping[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute loss per labeled task, then average tasks with task weights.
 
@@ -89,11 +90,50 @@ def masked_multitask_cross_entropy(
                     dtype=task_logits.dtype,
                 )
 
-            task_loss = F.cross_entropy(
-                task_logits[task_mask],
-                task_targets[task_mask],
-                weight=cw,
-            )
+            if (
+                per_exercise_class_weights is not None
+                and task_name in per_exercise_class_weights
+                and "exercise" in target_ids
+                and "exercise" in target_masks
+            ):
+                pecw = per_exercise_class_weights[task_name].to(
+                    device=task_logits.device,
+                    dtype=task_logits.dtype,
+                )
+                valid_logits = task_logits[task_mask]
+                valid_targets = task_targets[task_mask]
+                per_sample_ce = F.cross_entropy(
+                    valid_logits,
+                    valid_targets,
+                    reduction="none",
+                )
+                sample_w = (
+                    cw[valid_targets]
+                    if cw is not None
+                    else torch.ones_like(per_sample_ce)
+                )
+                ex_ids = target_ids["exercise"].to(
+                    device=task_logits.device,
+                    dtype=torch.long,
+                )[task_mask]
+                ex_mask = target_masks["exercise"].to(
+                    device=task_logits.device,
+                    dtype=torch.bool,
+                )[task_mask]
+                ex_valid = ex_mask & (ex_ids >= 0) & (ex_ids < pecw.shape[0])
+                safe_ex_ids = ex_ids.clamp(0, max(pecw.shape[0] - 1, 0))
+                sample_w = torch.where(
+                    ex_valid,
+                    pecw[safe_ex_ids, valid_targets],
+                    sample_w,
+                )
+                task_loss = (per_sample_ce * sample_w).sum() / sample_w.sum().clamp(min=1e-8)
+            else:
+                task_loss = F.cross_entropy(
+                    task_logits[task_mask],
+                    task_targets[task_mask],
+                    weight=cw,
+                )
 
         weight = 1.0 if task_weights is None else task_weights.get(task_name, 1.0)
         if weight <= 0:

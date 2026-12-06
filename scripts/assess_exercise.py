@@ -53,11 +53,6 @@ COUNTDOWN_SECONDS = 3.0
 MIN_CLIP_SECONDS = 3.0
 MIN_VISIBLE_RATIO = 0.7
 MAX_INTERPOLATION_GAP_SECONDS = 0.5
-DEFAULT_MODEL_PATH = (
-    PROJECT_ROOT / "artifacts" / "Model v14" / "best_model.pt"
-    if (PROJECT_ROOT / "artifacts" / "Model v14" / "best_model.pt").is_file()
-    else PROJECT_ROOT / "artifacts" / "Model v12" / "best_model.pt"
-)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -91,7 +86,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         type=Path,
-        default=DEFAULT_MODEL_PATH,
+        default=PROJECT_ROOT / "artifacts" / "Model v15" / "best_model.pt",
     )
     parser.add_argument(
         "--wrong-exercise-confidence",

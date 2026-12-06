@@ -332,6 +332,46 @@ class TestAssess(unittest.TestCase):
         self.assertEqual(result["failure_reason"], "exercise_mismatch")
         self.assertEqual(result["error"]["error_type"], "WrongExercise")
 
+    def test_conditioned_biomechanical_cross_error_when_sar_tilts_into_elk(self):
+        # Giao bài SAR nhưng nghiêng thân bù trừ khiến chuyển động giống ELK (48% vs SAR 33%),
+        # dù nhánh lỗi thô bị đánh lừa là Correct -> vẫn bắt đúng Error2 (Spine) của SAR!
+        probs = probabilities(
+            exercise=[0.01, 0.48, 0.15, 0.01, 0.01, 0.00, 0.33, 0.01],
+            exercise_error_class=[0.75, 0.05, 0.12, 0.08],
+            global_evaluation=[0.75, 0.15, 0.05, 0.05],
+            error_type=[0.72, 0.06, 0.13, 0.08, 0.01],
+            severity=[0.55, 0.45],
+            body_part=[0.77, 0.07, 0.14, 0.02],
+        )
+        result = assess(probs, expected_exercise="SAR", conditioned=True)
+        self.assertEqual(result["exercise"], "SAR")
+        self.assertEqual(result["predicted_exercise"], "ELK")
+        self.assertEqual(result["verdict"], "SAI")
+        self.assertFalse(result["passed"])
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["error"]["error_type"], "Error2")
+        self.assertEqual(result["error"]["body_part"], "Spine")
+        self.assertIn("nghiêng sang bên bù trừ", result["error"]["description"])
+
+    def test_conditioned_biomechanical_cross_error_when_sfr_moves_both_arms_into_sfe(self):
+        # Giao bài SFR nhưng nhấc cả tay trái khiến giống SFE (54% vs SFR 23%) -> bắt Error3 (BothArms)
+        probs = probabilities(
+            exercise=[0.04, 0.08, 0.02, 0.08, 0.23, 0.00, 0.01, 0.54],
+            exercise_error_class=[0.88, 0.03, 0.04, 0.05],
+            global_evaluation=[0.87, 0.08, 0.03, 0.02],
+            error_type=[0.90, 0.02, 0.03, 0.04, 0.01],
+            severity=[0.40, 0.60],
+            body_part=[0.48, 0.39, 0.11, 0.02],
+        )
+        result = assess(probs, expected_exercise="SFR", conditioned=True)
+        self.assertEqual(result["exercise"], "SFR")
+        self.assertEqual(result["predicted_exercise"], "SFE")
+        self.assertEqual(result["verdict"], "SAI")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["error"]["error_type"], "Error3")
+        self.assertEqual(result["error"]["body_part"], "BothArms")
+        self.assertEqual(result["error"]["severity"], "LargeError")
+
 
 if __name__ == "__main__":
     unittest.main()

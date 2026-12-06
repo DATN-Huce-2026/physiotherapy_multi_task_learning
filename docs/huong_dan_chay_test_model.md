@@ -39,6 +39,23 @@ python scripts/assess_exercise.py --source "video test/ten_video.mp4" --exercise
 - Mã bài: `CTK`, `ELK`, `RTK`, `SFL`, `SFR`, `SAL`, `SAR`, `SFE`.
 - Code hiện mặc định dùng **Model v12**. Để thử v13, thêm `--model "artifacts/Model v13/best_model.pt"`.
 
+### Chạy test hàng loạt toàn bộ thư mục `video test`
+
+Khi train xong model mới và muốn test một lượt toàn bộ video trong `video test` (tự động nhận mã bài từ tên thư mục con và xuất kết quả thành bảng):
+
+```powershell
+# Tự động dùng Model vX mới nhất trong artifacts/
+python scripts/test_all_videos.py
+
+# Hoặc chỉ định rõ phiên bản model cần test
+python scripts/test_all_videos.py --model "artifacts/Model v15/best_model.pt"
+```
+
+Kết quả được tổng hợp vào thư mục `outputs/` (theo tên model, ví dụ `Model_v15`):
+- `outputs/ket_qua_test_Model_v15.md`: bảng tổng hợp và chi tiết từng video, mở xem trực tiếp trong IDE.
+- `outputs/ket_qua_test_Model_v15.csv`: bảng CSV chuẩn UTF-8 BOM, mở trực tiếp bằng Excel không lỗi tiếng Việt.
+- `outputs/ket_qua_test_Model_v15.json`: dữ liệu chi tiết đầy đủ của tất cả các nhánh dự đoán.
+
 Nếu kết quả là **CHƯA ĐỦ TIN CẬY**, xác suất nhận diện bài đang dưới 60%.
 Lần tập này chưa được chấm đúng/sai, không có điểm và không tính vào số lần
 “chấm được”. Ví dụ đang tập SFL nhưng model đoán ELK ở mức 48% thì chưa đủ

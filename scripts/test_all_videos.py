@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Chạy test hàng loạt toàn bộ video trong thư mục `video test` bằng model đã train.
+"""Chạy test hàng loạt toàn bộ video trong thư mục `video_test` bằng model đã train.
 
 Script tự động:
 1. Tìm model mới nhất trong `artifacts/Model v*/best_model.pt` (hoặc nhận `--model`).
-2. Quét toàn bộ video trong thư mục `video test` (tự suy ra mã bài tập từ tên thư mục con
+2. Quét toàn bộ video trong thư mục `video_test` (tự suy ra mã bài tập từ tên thư mục con
    như `ELK`, `RTK`, `SAL`, `SAR`, `SFE`, `SFL`, `SFR`, `CTK` hoặc tiền tố tên file).
 3. Load model 1 lần duy nhất, chạy đánh giá cho từng video theo đúng pipeline của
    `scripts/assess_exercise.py` (reset bộ dò khung xương MediaPipe ở mỗi video để kết quả
@@ -52,6 +52,7 @@ from rehab_mtl.inference.assessment import (  # noqa: E402
     DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
     DEFAULT_MIN_ERROR_CONFIDENCE,
     DEFAULT_PASS_SCORE,
+    LEGACY_8_EXERCISE_LABELS,
     SEVERITY_VI,
     TASK_LABELS,
     load_descriptions,
@@ -65,6 +66,7 @@ if sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper):
         pass
 
 VALID_EXERCISES: tuple[str, ...] = TASK_LABELS["exercise"]
+ALL_KNOWN_EXERCISE_CODES: tuple[str, ...] = LEGACY_8_EXERCISE_LABELS
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mp4",
     ".avi",
@@ -100,7 +102,7 @@ def discover_videos(
 ) -> list[Path]:
     """Quét đệ quy toàn bộ video trong `video_dir` theo thứ tự ổn định."""
     if not video_dir.exists():
-        raise FileNotFoundError(f"Không tìm thấy thư mục video test: {video_dir}")
+        raise FileNotFoundError(f"Không tìm thấy thư mục video_test: {video_dir}")
     if video_dir.is_file():
         return [video_dir]
 
@@ -117,9 +119,14 @@ def discover_videos(
     return videos
 
 
-def infer_expected_exercise(video_path: Path, video_dir: Path | None = None) -> str | None:
-    """Tự suy luận mã bài tập (`CTK`, `ELK`, `RTK`, `SFL`, `SFR`, `SAL`, `SAR`, `SFE`) từ đường dẫn."""
-    valid_set = set(VALID_EXERCISES)
+def infer_expected_exercise(
+    video_path: Path,
+    video_dir: Path | None = None,
+    *,
+    valid_exercises: tuple[str, ...] | set[str] | None = None,
+) -> str | None:
+    """Tự suy luận mã bài tập (mặc định theo bộ 4 bài `CTK`, `ELK`, `RTK`, `SFE`) từ đường dẫn."""
+    valid_set = set(valid_exercises if valid_exercises is not None else VALID_EXERCISES)
 
     # 1. Ưu tiên tên thư mục cha gần nhất nằm trong `video_dir`
     if video_dir is not None and video_dir.is_dir():
@@ -672,7 +679,7 @@ def render_markdown_report(
         "",
         f"- **Model checkpoint**: `{metadata['model_path']}` "
         f"(`input_dim={metadata['input_dim']}`, `exercise_conditioned={metadata['exercise_conditioned']}`)",
-        f"- **Thư mục video test**: `{metadata['video_dir']}`",
+        f"- **Thư mục video_test**: `{metadata['video_dir']}`",
         f"- **Thời điểm chạy**: `{metadata['timestamp']}` "
         f"(Thời gian xử lý: `{metadata['elapsed_seconds']}s`)",
         f"- **Cấu hình đánh giá**: `video_mode={metadata['video_mode']}`, "
@@ -828,7 +835,7 @@ def print_console_table(rows: list[dict[str, Any]], summary: dict[str, Any]) -> 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Chạy test toàn bộ video trong thư mục 'video test' với model đã train "
+            "Chạy test toàn bộ video trong thư mục 'video_test' với model đã train "
             "và xuất bảng kết quả tổng hợp (.md, .csv, .json)."
         )
     )
@@ -845,8 +852,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--video-dir",
         type=Path,
-        default=PROJECT_ROOT / "video test",
-        help="Thư mục chứa các video cần test (mặc định: 'video test')",
+        default=PROJECT_ROOT / "video_test",
+        help="Thư mục chứa các video cần test (mặc định: 'video_test')",
     )
     parser.add_argument(
         "--exercises",
@@ -929,13 +936,28 @@ def run_batch(args: argparse.Namespace) -> int:
     from rehab_mtl.inference.predictor import load_model
 
     model_path = resolve_model_path(args.model, PROJECT_ROOT)
+    model = load_model(model_path)
+    supported_exercises = set(getattr(model, "exercise_to_id", {}).keys()) or set(VALID_EXERCISES)
+
     video_dir = args.video_dir if args.video_dir.is_absolute() else (PROJECT_ROOT / args.video_dir)
-    videos = discover_videos(
+    all_videos = discover_videos(
         video_dir,
         allowed_exercises=set(args.exercises) if args.exercises else None,
     )
+    if args.exercises is None and not args.no_infer_exercise and args.exercise is None and video_dir.is_dir():
+        # Tự động bỏ qua các thư mục bài tập cũ đã loại khỏi model (ví dụ SAL, SAR, SFL, SFR trên model 4 lớp)
+        videos = [
+            vp
+            for vp in all_videos
+            if (
+                infer_expected_exercise(vp, video_dir, valid_exercises=ALL_KNOWN_EXERCISE_CODES)
+                in (supported_exercises | {None})
+            )
+        ]
+    else:
+        videos = all_videos
     if not videos:
-        print(f"Không tìm thấy video nào trong: {video_dir}")
+        print(f"Không tìm thấy video phù hợp trong: {video_dir}")
         return 1
 
     model_slug = make_model_slug(model_path)
@@ -969,7 +991,6 @@ def run_batch(args: argparse.Namespace) -> int:
     print("=" * 88)
 
     start_time = time.perf_counter()
-    model = load_model(model_path)
     descriptions = load_descriptions()
     is_conditioned = bool(getattr(model, "exercise_conditioned", False))
 
@@ -980,7 +1001,11 @@ def run_batch(args: argparse.Namespace) -> int:
         elif args.exercise is not None:
             expected_ex = args.exercise
         else:
-            expected_ex = infer_expected_exercise(video_path, video_dir)
+            expected_ex = infer_expected_exercise(
+                video_path,
+                video_dir,
+                valid_exercises=supported_exercises,
+            )
 
         try:
             rel_video = str(video_path.relative_to(video_dir)).replace("\\", "/")

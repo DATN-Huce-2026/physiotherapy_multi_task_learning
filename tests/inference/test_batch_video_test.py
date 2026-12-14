@@ -43,14 +43,18 @@ class TestBatchVideoScript(unittest.TestCase):
     def test_infer_expected_exercise_from_folder_and_filename(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "SFL").mkdir()
-            nested = root / "SFL" / "clip01.mp4"
+            (root / "SFE").mkdir()
+            nested = root / "SFE" / "clip01.mp4"
             nested.write_bytes(b"fake")
-            self.assertEqual(infer_expected_exercise(nested, root), "SFL")
+            self.assertEqual(infer_expected_exercise(nested, root), "SFE")
 
-            flat = root / "SAR-stand-01.mp4"
+            flat = root / "CTK-stand-01.mp4"
             flat.write_bytes(b"fake")
-            self.assertEqual(infer_expected_exercise(flat, root), "SAR")
+            self.assertEqual(infer_expected_exercise(flat, root), "CTK")
+
+            removed = root / "SAL-stand-01.mp4"
+            removed.write_bytes(b"fake")
+            self.assertIsNone(infer_expected_exercise(removed, root))
 
             unknown = root / "random_video.mp4"
             unknown.write_bytes(b"fake")
@@ -173,7 +177,7 @@ class TestBatchVideoScript(unittest.TestCase):
                 "model_path": "artifacts/Model v15/best_model.pt",
                 "input_dim": 14,
                 "exercise_conditioned": True,
-                "video_dir": "video test",
+                "video_dir": "video_test",
                 "timestamp": "2026-12-06 17:00:00",
                 "elapsed_seconds": 3.1,
                 "video_mode": "clip",

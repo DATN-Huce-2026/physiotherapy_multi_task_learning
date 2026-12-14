@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from rehab_mtl.datasets.label_maps import TASK_MAPPINGS
+from rehab_mtl.datasets.label_maps import LEGACY_8_EXERCISE_TO_ID, TASK_MAPPINGS
 from rehab_mtl.features.angles import NUM_ANGLES, transform_kinect_sequence_to_angles  # [BỔ SUNG MỚI]
 from rehab_mtl.models.shared_backbone import KeraalSharedBackbone
 
@@ -46,8 +46,11 @@ def load_model(path: str | Path, *, pooling: str = "mean") -> KeraalSharedBackbo
         weight_key = mlp_out_key if mlp_out_key in state else linear_key
         if weight_key in state:
             num_classes = int(state[weight_key].shape[0])
-            sorted_items = sorted(default_map.items(), key=lambda kv: kv[1])[:num_classes]
-            custom_mappings[task_name] = dict(sorted_items)
+            if task_name == "exercise" and num_classes == len(LEGACY_8_EXERCISE_TO_ID):
+                custom_mappings[task_name] = dict(LEGACY_8_EXERCISE_TO_ID)
+            else:
+                sorted_items = sorted(default_map.items(), key=lambda kv: kv[1])[:num_classes]
+                custom_mappings[task_name] = dict(sorted_items)
         else:
             custom_mappings[task_name] = dict(default_map)
 

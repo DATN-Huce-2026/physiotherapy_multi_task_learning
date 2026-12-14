@@ -41,17 +41,13 @@ Hệ thống linh hoạt nhận **Video / Luồng Frame ảnh** hoặc **Chuỗi
 ## 3. Đầu ra (Output) & Định dạng JSON
 
 ### A. Tên / Mã bài tập (`exercise`)
-Hiện tại model hỗ trợ danh sách **8 bài tập** phục hồi chức năng từ 2 tập dữ liệu **KERAAL** (3 bài gốc) và **IntelliRehabDS** (5 bài mới bổ sung):
+Hiện tại model hỗ trợ danh sách **4 bài tập** phục hồi chức năng từ 2 tập dữ liệu **KERAAL** (3 bài gốc) và **IntelliRehabDS** (1 bài nâng hai tay `SFE`):
 
 | Mã bài tập (`code`) | Tên bài tập hiển thị (`exercise_name`) | Nguồn Dataset | Mô tả động tác |
 | :--- | :--- | :--- | :--- |
 | **`CTK`** | `CTK - Che mặt (Cache-tête)` | KERAAL | Gập hai tay đưa lên che mặt / chạm đầu |
 | **`ELK`** | `ELK - Kéo giãn bên (Étirement latéral)` | KERAAL | Nghiêng thân mình sang bên kết hợp nâng tay kéo giãn |
 | **`RTK`** | `RTK - Xoay thân (Rotation du tronc)` | KERAAL | Giơ tay và xoay vặn thân trên sang hai bên |
-| **`SFL`** | `SFL - Gập nâng vai trái ra trước (Shoulder Flexion Left)` | IntelliRehabDS | Duỗi thẳng và nâng cánh tay trái về phía trước lên cao |
-| **`SFR`** | `SFR - Gập nâng vai phải ra trước (Shoulder Flexion Right)` | IntelliRehabDS | Duỗi thẳng và nâng cánh tay phải về phía trước lên cao |
-| **`SAL`** | `SAL - Dang vai trái sang ngang (Shoulder Abduction Left)` | IntelliRehabDS | Duỗi thẳng và dang cánh tay trái sang ngang lên cao |
-| **`SAR`** | `SAR - Dang vai phải sang ngang (Shoulder Abduction Right)` | IntelliRehabDS | Duỗi thẳng và dang cánh tay phải sang ngang lên cao |
 | **`SFE`** | `SFE - Đan hai tay nâng lên cao (Shoulder Forward Elevation)` | IntelliRehabDS | Đan hai tay trước thân và nâng thẳng đồng thời lên qua đầu |
 
 *(Xem chi tiết đầy đủ kí hiệu, mã gốc dataset và danh mục lỗi từng bài tại [danh_sach_bai_tap.md](danh_sach_bai_tap.md)).*

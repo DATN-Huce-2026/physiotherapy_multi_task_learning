@@ -24,12 +24,15 @@ from typing import Any
 
 import numpy as np
 
-from rehab_mtl.datasets.label_maps import TASK_MAPPINGS
+from rehab_mtl.datasets.label_maps import LEGACY_8_EXERCISE_TO_ID, TASK_MAPPINGS
 
 # Tên lớp theo thứ tự id lúc train
 TASK_LABELS: dict[str, tuple[str, ...]] = {
     task: tuple(sorted(mapping, key=lambda k: mapping[k])) for task, mapping in TASK_MAPPINGS.items()
 }
+LEGACY_8_EXERCISE_LABELS: tuple[str, ...] = tuple(
+    sorted(LEGACY_8_EXERCISE_TO_ID, key=lambda k: LEGACY_8_EXERCISE_TO_ID[k])
+)
 CORRECT_HEADS = ("global_evaluation", "exercise_error_class", "error_type")
 ERROR_CODES = ("Error1", "Error2", "Error3", "Other")
 DEFAULT_PASS_SCORE = 40.0
@@ -53,45 +56,20 @@ EXERCISE_PRIOR_CALIBRATION: dict[str, dict[str, tuple[float, ...]]] = {
 }
 
 # Ánh xạ lỗi sinh cơ học khi người tập thực hiện bài được giao (expected) sai kỹ thuật
-# khiến hình thái chuyển động bị biến dạng sang một bài tập liên quan (predicted).
+# khiến hình thái chuyển động bị biến dạng sang một bài tập liên quan (predicted) trong bộ 4 bài (CTK, ELK, RTK, SFE).
 # Các cặp không thuộc bảng này (khác hẳn nhóm cơ/động tác) sẽ bị bắt lỗi WrongExercise.
 CROSS_EXERCISE_BIOMECHANICAL_MAP: dict[tuple[str, str], tuple[str, str]] = {
-    # ELK (Kéo giãn bên): tay đối diện di chuyển / thiếu nghiêng thân / tay trên duỗi ngang không gập
-    ("ELK", "SFL"): ("Error1", "Spine"),
-    ("ELK", "SFR"): ("Error1", "Spine"),
-    ("ELK", "SAL"): ("Error3", "LeftArm"),
-    ("ELK", "SAR"): ("Error3", "RightArm"),
+    # ELK (Kéo giãn bên): thiếu nghiêng thân / xoay thân hoặc nhấc luôn cả tay đối diện
     ("ELK", "RTK"): ("Error2", "Spine"),
+    ("ELK", "SFE"): ("Error1", "Spine"),
+    ("ELK", "CTK"): ("Error1", "Spine"),
     # RTK (Xoay thân): thân bị nghiêng sang bên thay vì giữ thẳng trục xoay
     ("RTK", "ELK"): ("Error3", "Spine"),
-    # Nhóm nâng/dang 1 vai (SAL/SAR/SFL/SFR) nhưng nghiêng thân mình bù trừ -> giống ELK
-    ("SAL", "ELK"): ("Error2", "Spine"),
-    ("SAR", "ELK"): ("Error2", "Spine"),
-    ("SFL", "ELK"): ("Error2", "Spine"),
-    ("SFR", "ELK"): ("Error2", "Spine"),
-    # Nhóm nâng/dang 1 vai nhưng nhấc luôn cả tay đối diện -> giống bài 2 tay (SFE / CTK)
-    ("SFL", "SFE"): ("Error3", "BothArms"),
-    ("SFR", "SFE"): ("Error3", "BothArms"),
-    ("SAL", "SFE"): ("Error3", "BothArms"),
-    ("SAR", "SFE"): ("Error3", "BothArms"),
-    ("SFL", "CTK"): ("Error3", "BothArms"),
-    ("SFR", "CTK"): ("Error3", "BothArms"),
-    # Nhóm nâng/dang 1 vai nhưng di chuyển nhầm tay đối diện
-    ("SFL", "SFR"): ("Error3", "LeftArm"),
-    ("SFR", "SFL"): ("Error3", "RightArm"),
-    ("SAL", "SAR"): ("Error3", "LeftArm"),
-    ("SAR", "SAL"): ("Error3", "RightArm"),
-    # Nâng vai trước vs dang vai ngang cùng bên (sai mặt phẳng/biên độ nâng vai)
-    ("SFL", "SAL"): ("Error1", "LeftArm"),
-    ("SAL", "SFL"): ("Error1", "LeftArm"),
-    ("SFR", "SAR"): ("Error1", "RightArm"),
-    ("SAR", "SFR"): ("Error1", "RightArm"),
-    # SFE (Đan 2 tay nâng cao) nhưng hai tay nâng không đều / lệch thân
-    ("SFE", "SFL"): ("Error3", "BothArms"),
-    ("SFE", "SFR"): ("Error3", "BothArms"),
-    ("SFE", "SAL"): ("Error3", "BothArms"),
-    ("SFE", "SAR"): ("Error3", "BothArms"),
+    # SFE (Đan 2 tay nâng cao): gập khuỷu dừng thấp ngang đầu/mặt hoặc nghiêng lệch thân sang một bên
+    ("SFE", "CTK"): ("Error3", "BothArms"),
     ("SFE", "ELK"): ("Error2", "Spine"),
+    # CTK (Che mặt): duỗi thẳng hai tay vươn quá đầu thay vì gập khuỷu che mặt
+    ("CTK", "SFE"): ("Error3", "BothArms"),
 }
 MIN_CROSS_EXERCISE_MARGIN = 0.10
 
@@ -124,9 +102,21 @@ def load_descriptions(path: str | Path | None = None) -> dict[str, Any]:
         return json.load(file)
 
 
-def _top(task: str, probabilities: np.ndarray) -> tuple[str, float]:
+def _top(task: str, probabilities: np.ndarray, labels: tuple[str, ...] | None = None) -> tuple[str, float]:
+    active_labels = labels or TASK_LABELS[task]
     index = int(np.argmax(probabilities))
-    return TASK_LABELS[task][index], round(float(probabilities[index]), 4)
+    return active_labels[index], round(float(probabilities[index]), 4)
+
+
+def _resolve_exercise_labels(ex_probs: np.ndarray) -> tuple[str, ...]:
+    n = len(ex_probs)
+    if n == len(TASK_LABELS["exercise"]):
+        return TASK_LABELS["exercise"]
+    if n == len(LEGACY_8_EXERCISE_LABELS):
+        return LEGACY_8_EXERCISE_LABELS
+    if 0 < n < len(TASK_LABELS["exercise"]):
+        return TASK_LABELS["exercise"][:n]
+    raise ValueError(f"Kích thước xác suất exercise không hợp lệ: {n}")
 
 
 def assess(
@@ -155,8 +145,6 @@ def assess(
     """
     if exercise_mode not in VALID_EXERCISE_MODES:
         raise ValueError(f"exercise_mode phải là một trong {VALID_EXERCISE_MODES}")
-    if expected_exercise is not None and expected_exercise not in TASK_LABELS["exercise"]:
-        raise ValueError(f"Mã bài tập không hợp lệ: {expected_exercise!r}")
     if exercise_mode == "selected" and expected_exercise is None:
         raise ValueError("Chế độ selected cần expected_exercise")
     if not 0 < pass_score < 100:
@@ -175,16 +163,20 @@ def assess(
         )
     descriptions = descriptions or load_descriptions()
     probs = {task: np.asarray(probabilities[task], dtype=float) for task in TASK_LABELS}
+    ex_labels = _resolve_exercise_labels(probs["exercise"])
+
+    if expected_exercise is not None and expected_exercise not in ex_labels:
+        raise ValueError(f"Mã bài tập không hợp lệ: {expected_exercise!r}")
 
     use_conditioned = bool(conditioned and expected_exercise is not None)
-    predicted_exercise, predicted_conf = _top("exercise", probs["exercise"])
+    predicted_exercise, predicted_conf = _top("exercise", probs["exercise"], ex_labels)
     exercise = (
         expected_exercise
         if (exercise_mode == "selected" or use_conditioned)
         else predicted_exercise
     )
     assert exercise is not None
-    exercise_conf = round(float(probs["exercise"][TASK_LABELS["exercise"].index(exercise)]), 4)
+    exercise_conf = round(float(probs["exercise"][ex_labels.index(exercise)]), 4)
     recognition: dict[str, Any] = {
         "exercise_mode": exercise_mode,
         "expected_exercise": expected_exercise,
@@ -213,7 +205,12 @@ def assess(
     exercise_name = descriptions["exercise_names"].get(exercise, exercise)
     predicted_name = descriptions["exercise_names"].get(predicted_exercise, predicted_exercise)
     head_predictions = {
-        task: dict(zip(("label", "confidence"), _top(task, probs[task])))
+        task: dict(
+            zip(
+                ("label", "confidence"),
+                _top(task, probs[task], ex_labels if task == "exercise" else None),
+            )
+        )
         for task in TASK_LABELS
     }
 
@@ -518,7 +515,12 @@ def assess(
         "min_error_confidence": min_error_confidence,
         "scoring_mode": scoring_mode,
         "head_predictions": {
-            task: dict(zip(("label", "confidence"), _top(task, probs[task])))
+            task: dict(
+                zip(
+                    ("label", "confidence"),
+                    _top(task, probs[task], ex_labels if task == "exercise" else None),
+                )
+            )
             for task in TASK_LABELS
         },
         "warnings": warnings,

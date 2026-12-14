@@ -31,17 +31,17 @@ python scripts/assess_exercise.py --source 0 --exercise CTK --model "artifacts/M
 Thay tên video và mã bài tập cho phù hợp:
 
 ```powershell
-python scripts/assess_exercise.py --source "video test/ten_video.mp4" --exercise CTK --video-mode clip --no-display --report "outputs/ket_qua_test.json"
+python scripts/assess_exercise.py --source "video_test/ten_video.mp4" --exercise CTK --video-mode clip --no-display --report "outputs/ket_qua_test.json"
 ```
 
 - `--video-mode clip`: cả video là một lần tập; dùng `--video-mode auto` để tự tách nhiều lần tập.
 - Bỏ `--no-display` để xem video khi chạy.
-- Mã bài: `CTK`, `ELK`, `RTK`, `SFL`, `SFR`, `SAL`, `SAR`, `SFE`.
-- Code hiện mặc định dùng **Model v12**. Để thử v13, thêm `--model "artifacts/Model v13/best_model.pt"`.
+- Mã bài: `CTK`, `ELK`, `RTK`, `SFE`.
+- Code tự động chọn checkpoint mới nhất (`Model v16/best_model.pt`, hoặc fallback `Model v15/best_model.pt`). Để thử phiên bản khác, thêm `--model "artifacts/Model v15/best_model.pt"`.
 
-### Chạy test hàng loạt toàn bộ thư mục `video test`
+### Chạy test hàng loạt toàn bộ thư mục `video_test`
 
-Khi train xong model mới và muốn test một lượt toàn bộ video trong `video test` (tự động nhận mã bài từ tên thư mục con và xuất kết quả thành bảng):
+Khi train xong model mới và muốn test một lượt toàn bộ video trong `video_test` (tự động nhận mã bài từ tên thư mục con và xuất kết quả thành bảng):
 
 ```powershell
 # Tự động dùng Model vX mới nhất trong artifacts/

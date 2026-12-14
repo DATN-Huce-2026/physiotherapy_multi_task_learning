@@ -106,7 +106,7 @@ class TestAnglesPipeline(unittest.TestCase):
         outputs = model(x, lengths)
         self.assertIn("exercise", outputs)
         self.assertIn("quality", outputs)
-        self.assertEqual(outputs["exercise"].shape, (batch_size, 8))
+        self.assertEqual(outputs["exercise"].shape, (batch_size, 4))
         self.assertEqual(outputs["quality"].shape, (batch_size,))
 
     def test_collate_fn_with_angles(self):

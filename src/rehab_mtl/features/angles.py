@@ -35,20 +35,22 @@ ANKLE_RIGHT = 18
 FOOT_RIGHT = 19
 SPINE_SHOULDER = 20
 
-# Danh sách tên 12 góc giải phẫu
+# Danh sách tên 14 góc giải phẫu (12 góc cơ bản + 2 góc hướng mặt phẳng vai trước/ngang)
 ANGLE_NAMES = (
-    "left_elbow",      # 1. Khuỷu tay trái
-    "right_elbow",     # 2. Khuỷu tay phải
-    "left_shoulder",   # 3. Khớp vai trái
-    "right_shoulder",  # 4. Khớp vai phải
-    "left_hip",        # 5. Khớp háng trái
-    "right_hip",       # 6. Khớp háng phải
-    "left_knee",       # 7. Khớp gối trái
-    "right_knee",      # 8. Khớp gối phải
-    "left_ankle",      # 9. Cổ chân trái
-    "right_ankle",     # 10. Cổ chân phải
-    "spine_flexion",   # 11. Gập/duỗi cột sống
-    "trunk_tilt",      # 12. Nghiêng thân mình so với phương thẳng đứng Y (đối xứng trái/phải)
+    "left_elbow",              # 1. Khuỷu tay trái
+    "right_elbow",             # 2. Khuỷu tay phải
+    "left_shoulder",           # 3. Khớp vai trái (góc dang ngang so với xương đòn)
+    "right_shoulder",          # 4. Khớp vai phải (góc dang ngang so với xương đòn)
+    "left_hip",                # 5. Khớp háng trái
+    "right_hip",               # 6. Khớp háng phải
+    "left_knee",               # 7. Khớp gối trái
+    "right_knee",              # 8. Khớp gối phải
+    "left_ankle",              # 9. Cổ chân trái
+    "right_ankle",             # 10. Cổ chân phải
+    "spine_flexion",           # 11. Gập/duỗi cột sống
+    "trunk_tilt",              # 12. Nghiêng thân mình so với phương thẳng đứng Y (đối xứng trái/phải)
+    "left_shoulder_forward",   # 13. Hướng nâng cánh tay trái so với pháp tuyến trước ngực (phân biệt SFL vs SAL)
+    "right_shoulder_forward",  # 14. Hướng nâng cánh tay phải so với pháp tuyến trước ngực (phân biệt SFR vs SAR)
 )
 NUM_ANGLES = len(ANGLE_NAMES)
 
@@ -92,6 +94,9 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
     joints = np.asarray(frame, dtype=np.float32).reshape(25, 3)
     vertical_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     spine_vec = joints[SPINE_SHOULDER] - joints[SPINE_BASE]
+    shoulder_lr_vec = joints[SHOULDER_RIGHT] - joints[SHOULDER_LEFT]
+    # Pháp tuyến hướng thẳng ra phía trước ngực người tập (bất biến với góc xoay người)
+    chest_forward_vec = np.cross(spine_vec, shoulder_lr_vec)
 
     angles = [
         # 1. Khuỷu tay trái: ShoulderLeft(4) - ElbowLeft(5) - WristLeft(6)
@@ -118,6 +123,10 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
         calculate_angle_3d(joints[SPINE_BASE], joints[SPINE_MID], joints[SPINE_SHOULDER]),
         # 12. Nghiêng thân mình: Góc giữa trục thân (SpineBase -> SpineShoulder) và phương thẳng đứng Y
         _vector_angle_3d(spine_vec, vertical_up),
+        # 13. Hướng vai trái ra phía trước ngực: Góc giữa cánh tay trái (ShoulderLeft -> ElbowLeft) và pháp tuyến ngực
+        _vector_angle_3d(joints[ELBOW_LEFT] - joints[SHOULDER_LEFT], chest_forward_vec),
+        # 14. Hướng vai phải ra phía trước ngực: Góc giữa cánh tay phải (ShoulderRight -> ElbowRight) và pháp tuyến ngực
+        _vector_angle_3d(joints[ELBOW_RIGHT] - joints[SHOULDER_RIGHT], chest_forward_vec),
     ]
     return np.array(angles, dtype=np.float32)
 

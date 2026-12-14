@@ -55,7 +55,7 @@ class TestAnglesPipeline(unittest.TestCase):
         self.assertTrue(np.all(angles <= math.pi))
 
     def test_trunk_tilt_symmetry_and_torso_twist(self):
-        self.assertEqual(NUM_ANGLES, 12)
+        self.assertEqual(NUM_ANGLES, 14)
         tilt_idx = ANGLE_NAMES.index("trunk_tilt")
 
         def make_pose(tilt_x: float = 0.0) -> np.ndarray:
@@ -75,6 +75,34 @@ class TestAnglesPipeline(unittest.TestCase):
 
         upright = extract_angles_from_kinect_frame(make_pose(tilt_x=0.0))
         self.assertAlmostEqual(float(upright[tilt_idx]), 0.0, places=3)
+
+    def test_shoulder_forward_vs_abduction_direction_angles(self):
+        from rehab_mtl.features.angles import ELBOW_LEFT, ELBOW_RIGHT
+
+        fwd_l_idx = ANGLE_NAMES.index("left_shoulder_forward")
+        fwd_r_idx = ANGLE_NAMES.index("right_shoulder_forward")
+
+        base = np.zeros((25, 3), dtype=np.float32)
+        base[SPINE_BASE] = [0.0, 0.0, 2.0]
+        base[SPINE_SHOULDER] = [0.0, 0.5, 2.0]
+        base[SHOULDER_LEFT] = [-0.2, 0.5, 2.0]
+        base[SHOULDER_RIGHT] = [0.2, 0.5, 2.0]
+
+        # 1. Nâng tay trái thẳng ra phía trước ngực (-Z): góc với pháp tuyến ngực ~ 0 rad
+        pose_flexion = base.copy()
+        pose_flexion[ELBOW_LEFT] = [-0.2, 0.5, 1.7]
+        pose_flexion[ELBOW_RIGHT] = [0.2, 0.2, 2.0]  # tay phải buông dọc thân
+        ang_flex = extract_angles_from_kinect_frame(pose_flexion)
+        self.assertAlmostEqual(float(ang_flex[fwd_l_idx]), 0.0, places=3)
+        self.assertAlmostEqual(float(ang_flex[fwd_r_idx]), math.pi / 2, places=3)
+
+        # 2. Dang tay trái sang ngang (-X): vuông góc pháp tuyến ngực (~ pi/2 rad)
+        pose_abduction = base.copy()
+        pose_abduction[ELBOW_LEFT] = [-0.5, 0.5, 2.0]
+        pose_abduction[ELBOW_RIGHT] = [0.2, 0.5, 1.7]  # tay phải nâng ra trước
+        ang_abd = extract_angles_from_kinect_frame(pose_abduction)
+        self.assertAlmostEqual(float(ang_abd[fwd_l_idx]), math.pi / 2, places=3)
+        self.assertAlmostEqual(float(ang_abd[fwd_r_idx]), 0.0, places=3)
 
     def test_resample_sequence_to_fixed_length(self):
         rng = np.random.default_rng(42)

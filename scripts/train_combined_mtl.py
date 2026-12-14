@@ -339,9 +339,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--irds-exercises",
         nargs="+",
-        default=["SFL", "SFR", "SAL", "SAR", "SFE"],
-        choices=["SFL", "SFR", "SAL", "SAR", "SFE"],
-        help="IntelliRehabDS exercise codes to keep (default: SFL SFR SAL SAR SFE)",
+        default=["SFE"],
+        choices=["SFE"],
+        help="IntelliRehabDS exercise codes to keep (default: SFE)",
     )
     parser.add_argument(
         "--no-irds",
@@ -436,8 +436,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v15",
-        help="Directory to save model checkpoints and logs (default: artifacts/Model v15)",
+        default=PROJECT_ROOT / "artifacts" / "Model v16",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v16)",
     )
     parser.add_argument(
         "--preload",
@@ -489,8 +489,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--balanced-sampling",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Balance sampling with WeightedRandomSampler (default: False; per-exercise loss weights are used instead)",
+        default=True,
+        help="Balance sampling across (exercise, Correct/Error) pairs with WeightedRandomSampler (default: True)",
     )
     # [BỔ SUNG MỚI]: Cấu hình góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(

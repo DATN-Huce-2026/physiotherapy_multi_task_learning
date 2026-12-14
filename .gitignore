@@ -7,6 +7,6 @@ data/raw/
 data/interim/
 data/processed/
 
-video test/
+video_test/
 debug.json
 artifacts/

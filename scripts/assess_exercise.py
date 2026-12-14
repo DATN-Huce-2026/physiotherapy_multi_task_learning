@@ -29,6 +29,8 @@ from rehab_mtl.inference.assessment import (  # noqa: E402
     DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
     DEFAULT_MIN_ERROR_CONFIDENCE,
     DEFAULT_PASS_SCORE,
+    LEGACY_8_EXERCISE_LABELS,
+    TASK_LABELS,
     assess,
     load_descriptions,
 )
@@ -55,6 +57,14 @@ MIN_VISIBLE_RATIO = 0.7
 MAX_INTERPOLATION_GAP_SECONDS = 0.5
 
 
+def _default_model_path() -> Path:
+    preferred = PROJECT_ROOT / "artifacts" / "Model v16" / "best_model.pt"
+    if preferred.is_file():
+        return preferred
+    fallback = PROJECT_ROOT / "artifacts" / "Model v15" / "best_model.pt"
+    return fallback if fallback.is_file() else preferred
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Đánh giá một lần tập vật lý trị liệu từ webcam/video bằng model đã train."
@@ -74,8 +84,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--exercise",
-        choices=("CTK", "ELK", "RTK", "SFL", "SFR", "SAL", "SAR", "SFE"),
-        help="Bài người tập được giao; dùng cùng --exercise-mode selected để kiểm thử lỗi theo bài này",
+        choices=TASK_LABELS["exercise"],
+        help="Bài người tập được giao (CTK, ELK, RTK, SFE); dùng cùng --exercise-mode verify/selected",
     )
     parser.add_argument(
         "--exercise-mode",
@@ -86,7 +96,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v15" / "best_model.pt",
+        default=_default_model_path(),
     )
     parser.add_argument(
         "--wrong-exercise-confidence",

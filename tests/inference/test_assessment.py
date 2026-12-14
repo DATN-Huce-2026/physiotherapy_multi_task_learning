@@ -7,7 +7,7 @@ from rehab_mtl.inference.assessment import TASK_LABELS, assess
 
 def probabilities(**overrides):
     base = {
-        "exercise": [0.9, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "exercise": [0.9, 0.05, 0.05, 0.0],
         "exercise_error_class": [0.7, 0.1, 0.1, 0.1],
         "global_evaluation": [0.7, 0.2, 0.05, 0.05],
         "error_type": [0.6, 0.1, 0.1, 0.1, 0.1],
@@ -22,7 +22,7 @@ class TestAssess(unittest.TestCase):
     def test_thu_tu_nhan_lay_tu_label_maps(self):
         self.assertEqual(
             TASK_LABELS["exercise"],
-            ("CTK", "ELK", "RTK", "SFL", "SFR", "SAL", "SAR", "SFE"),
+            ("CTK", "ELK", "RTK", "SFE"),
         )
         self.assertEqual(TASK_LABELS["global_evaluation"][0], "Correct")
         self.assertEqual(TASK_LABELS["error_type"][0], "none")
@@ -173,7 +173,7 @@ class TestAssess(unittest.TestCase):
 
     def test_tra_ve_sai_khi_du_doan_khac_bai_da_chon(self):
         result = assess(
-            probabilities(exercise=[0.1, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            probabilities(exercise=[0.1, 0.8, 0.1, 0.0]),
             expected_exercise="CTK",
         )
         self.assertEqual(result["exercise"], "ELK")
@@ -190,7 +190,7 @@ class TestAssess(unittest.TestCase):
 
     def test_khong_cham_khi_do_tin_cay_bai_tap_thap(self):
         result = assess(
-            probabilities(exercise=[0.4, 0.35, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            probabilities(exercise=[0.4, 0.35, 0.25, 0.0]),
             expected_exercise="CTK",
         )
         self.assertEqual(result["verdict"], "CHƯA ĐỦ TIN CẬY")
@@ -203,10 +203,10 @@ class TestAssess(unittest.TestCase):
         self.assertEqual(len(result["warnings"]), 1)
 
     def test_uncertain_elk_does_not_prove_wrong_intelli_exercise(self):
-        for expected in (None, "SFL", "SFR", "SAL", "SAR", "SFE"):
+        for expected in (None, "SFE"):
             with self.subTest(expected=expected):
                 result = assess(
-                    probabilities(exercise=[0.02, 0.48, 0.02, 0.30, 0.05, 0.05, 0.04, 0.04]),
+                    probabilities(exercise=[0.04, 0.48, 0.08, 0.40]),
                     expected_exercise=expected,
                 )
                 self.assertIsNone(result["passed"])
@@ -216,25 +216,25 @@ class TestAssess(unittest.TestCase):
                 self.assertEqual(result["expected_exercise"], expected)
                 self.assertIn("48%", result["warnings"][0])
 
-    def test_cham_bai_tap_intelli_rehab_theo_phuong_phap_2(self):
+    def test_cham_bai_tap_intelli_rehab_sfe(self):
         result = assess(
             probabilities(
-                exercise=[0.01, 0.01, 0.01, 0.88, 0.03, 0.02, 0.02, 0.02],  # SFL
+                exercise=[0.02, 0.03, 0.05, 0.90],  # SFE
                 exercise_error_class=[0.1, 0.7, 0.1, 0.1],  # Error1
                 global_evaluation=[0.1, 0.75, 0.1, 0.05],  # Incorrect
                 error_type=[0.1, 0.7, 0.1, 0.05, 0.05],  # Error1
                 severity=[0.2, 0.8],  # LargeError
-                body_part=[0.05, 0.05, 0.1, 0.8],  # LeftArm
+                body_part=[0.05, 0.80, 0.08, 0.07],  # BothArms
             ),
             quality=0.40,
-            expected_exercise="SFL",
+            expected_exercise="SFE",
         )
-        self.assertEqual(result["exercise"], "SFL")
+        self.assertEqual(result["exercise"], "SFE")
         self.assertEqual(result["verdict"], "SAI")
         self.assertIsNotNone(result["error"])
         self.assertEqual(result["error"]["error_type"], "Error1")
-        self.assertEqual(result["error"]["body_part"], "LeftArm")
-        self.assertIn("vai trái", result["error"]["description"])
+        self.assertEqual(result["error"]["body_part"], "BothArms")
+        self.assertIn("Hai tay nâng qua đầu", result["error"]["description"])
 
     def test_selected_elk_reports_three_errors_despite_wrong_or_uncertain_recognition(self):
         descriptions = (
@@ -243,9 +243,9 @@ class TestAssess(unittest.TestCase):
             "Tay phía trên chưa gập đúng",
         )
         for exercise_probs in (
-            [0.9, 0.05, 0.05, 0, 0, 0, 0, 0],  # confident CTK
-            [0.4, 0.35, 0.25, 0, 0, 0, 0, 0],  # uncertain CTK
-            [0.3, 0.4, 0.3, 0, 0, 0, 0, 0],  # uncertain ELK
+            [0.9, 0.05, 0.05, 0.0],  # confident CTK
+            [0.4, 0.35, 0.25, 0.0],  # uncertain CTK
+            [0.3, 0.4, 0.3, 0.0],  # uncertain ELK
         ):
             for error_index, description in enumerate(descriptions, start=1):
                 with self.subTest(exercise=exercise_probs, error=error_index):
@@ -277,7 +277,7 @@ class TestAssess(unittest.TestCase):
                     self.assertIn("tham khảo", result["warnings"][0])
                     # Selected ELK must use the same calibration as recognized ELK.
                     reference = assess(probabilities(
-                        **{**probs, "exercise": [0.05, 0.9, 0.05, 0, 0, 0, 0, 0]}
+                        **{**probs, "exercise": [0.05, 0.9, 0.05, 0.0]}
                     ), expected_exercise="ELK")
                     self.assertEqual(result["error"], reference["error"])
                     self.assertEqual(result["score"], reference["score"])
@@ -300,77 +300,82 @@ class TestAssess(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 assess(probabilities(), **options)
 
-    def test_conditioned_elk_error_not_blocked_when_motion_resembles_sfl(self):
-        # Tập ELK mắc Error1 khiến nhánh exercise đoán nhầm sang SFL (75% < ngưỡng 88%)
+    def test_conditioned_elk_error_not_blocked_when_motion_resembles_sfe(self):
+        # Tập ELK mắc Error1 (nhấc cả tay đối diện) khiến nhánh exercise đoán nhầm sang SFE (75%)
         probs = probabilities(
-            exercise=[0.01, 0.02, 0.02, 0.75, 0.05, 0.05, 0.05, 0.05],  # SFL 75%
+            exercise=[0.05, 0.10, 0.10, 0.75],  # SFE 75%
             exercise_error_class=[0.05, 0.80, 0.10, 0.05],  # Error1
             global_evaluation=[0.05, 0.85, 0.05, 0.05],  # Incorrect
             error_type=[0.05, 0.80, 0.05, 0.05, 0.05],  # Error1
             severity=[0.20, 0.80],  # LargeError
-            body_part=[0.10, 0.10, 0.70, 0.10],  # RightArm
+            body_part=[0.70, 0.10, 0.10, 0.10],  # Spine
         )
         result = assess(probs, expected_exercise="ELK", conditioned=True)
         self.assertTrue(result["conditioned"])
         self.assertEqual(result["exercise"], "ELK")
-        self.assertEqual(result["predicted_exercise"], "SFL")
+        self.assertEqual(result["predicted_exercise"], "SFE")
         self.assertEqual(result["verdict"], "SAI")
         self.assertFalse(result["passed"])
         self.assertNotIn("failure_reason", result)
         self.assertEqual(result["error"]["error_type"], "Error1")
         self.assertEqual(result["error"]["description"], "Tay đối diện không giữ dọc theo thân")
-        self.assertTrue(any("SFL" in w for w in result["warnings"]))
+        self.assertTrue(any("SFE" in w for w in result["warnings"]))
 
     def test_conditioned_verify_still_catches_obvious_wrong_exercise(self):
-        # Giao bài ELK nhưng người tập làm động tác SFE rõ rệt (93% >= 88%)
+        # Giao bài RTK nhưng người tập làm động tác SFE rõ rệt (94% >= 60%, cặp không liên quan)
         probs = probabilities(
-            exercise=[0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.93],
+            exercise=[0.02, 0.02, 0.02, 0.94],
         )
-        result = assess(probs, expected_exercise="ELK", conditioned=True)
+        result = assess(probs, expected_exercise="RTK", conditioned=True)
         self.assertEqual(result["verdict"], "SAI")
         self.assertEqual(result["score"], 0.0)
         self.assertEqual(result["failure_reason"], "exercise_mismatch")
         self.assertEqual(result["error"]["error_type"], "WrongExercise")
 
-    def test_conditioned_biomechanical_cross_error_when_sar_tilts_into_elk(self):
-        # Giao bài SAR nhưng nghiêng thân bù trừ khiến chuyển động giống ELK (48% vs SAR 33%),
-        # dù nhánh lỗi thô bị đánh lừa là Correct -> vẫn bắt đúng Error2 (Spine) của SAR!
+    def test_conditioned_biomechanical_cross_error_when_sfe_tilts_into_elk(self):
+        # Giao bài SFE nhưng nghiêng thân bù trừ khiến chuyển động giống ELK (52% vs SFE 33%) -> bắt Error2 (Spine)
         probs = probabilities(
-            exercise=[0.01, 0.48, 0.15, 0.01, 0.01, 0.00, 0.33, 0.01],
+            exercise=[0.03, 0.52, 0.12, 0.33],
             exercise_error_class=[0.75, 0.05, 0.12, 0.08],
             global_evaluation=[0.75, 0.15, 0.05, 0.05],
             error_type=[0.72, 0.06, 0.13, 0.08, 0.01],
             severity=[0.55, 0.45],
             body_part=[0.77, 0.07, 0.14, 0.02],
         )
-        result = assess(probs, expected_exercise="SAR", conditioned=True)
-        self.assertEqual(result["exercise"], "SAR")
+        result = assess(probs, expected_exercise="SFE", conditioned=True)
+        self.assertEqual(result["exercise"], "SFE")
         self.assertEqual(result["predicted_exercise"], "ELK")
         self.assertEqual(result["verdict"], "SAI")
         self.assertFalse(result["passed"])
         self.assertIsNotNone(result["error"])
         self.assertEqual(result["error"]["error_type"], "Error2")
         self.assertEqual(result["error"]["body_part"], "Spine")
-        self.assertIn("nghiêng sang bên bù trừ", result["error"]["description"])
+        self.assertIn("Lưng bị ưỡn hoặc thân nghiêng", result["error"]["description"])
 
-    def test_conditioned_biomechanical_cross_error_when_sfr_moves_both_arms_into_sfe(self):
-        # Giao bài SFR nhưng nhấc cả tay trái khiến giống SFE (54% vs SFR 23%) -> bắt Error3 (BothArms)
+    def test_conditioned_biomechanical_cross_error_when_sfe_bends_into_ctk(self):
+        # Giao bài SFE nhưng gập khuỷu tay dừng ngang đầu khiến giống CTK (58% vs SFE 24%) -> bắt Error3 (BothArms)
         probs = probabilities(
-            exercise=[0.04, 0.08, 0.02, 0.08, 0.23, 0.00, 0.01, 0.54],
+            exercise=[0.58, 0.10, 0.08, 0.24],
             exercise_error_class=[0.88, 0.03, 0.04, 0.05],
             global_evaluation=[0.87, 0.08, 0.03, 0.02],
             error_type=[0.90, 0.02, 0.03, 0.04, 0.01],
             severity=[0.40, 0.60],
-            body_part=[0.48, 0.39, 0.11, 0.02],
+            body_part=[0.30, 0.55, 0.10, 0.05],
         )
-        result = assess(probs, expected_exercise="SFR", conditioned=True)
-        self.assertEqual(result["exercise"], "SFR")
-        self.assertEqual(result["predicted_exercise"], "SFE")
+        result = assess(probs, expected_exercise="SFE", conditioned=True)
+        self.assertEqual(result["exercise"], "SFE")
+        self.assertEqual(result["predicted_exercise"], "CTK")
         self.assertEqual(result["verdict"], "SAI")
         self.assertFalse(result["passed"])
         self.assertEqual(result["error"]["error_type"], "Error3")
         self.assertEqual(result["error"]["body_part"], "BothArms")
         self.assertEqual(result["error"]["severity"], "LargeError")
+
+    def test_legacy_8_class_probabilities_backward_compatible(self):
+        probs = probabilities(exercise=[0.02, 0.03, 0.03, 0.01, 0.01, 0.01, 0.01, 0.88])
+        result = assess(probs, expected_exercise="SFE", conditioned=True)
+        self.assertEqual(result["exercise"], "SFE")
+        self.assertEqual(result["verdict"], "ĐÚNG")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from rehab_mtl.datasets.label_maps import LEGACY_8_EXERCISE_TO_ID, TASK_MAPPINGS
 from rehab_mtl.features.angles import NUM_ANGLES
 from rehab_mtl.inference.predictor import load_model, predict
 from rehab_mtl.models.shared_backbone import KeraalSharedBackbone
@@ -63,22 +64,23 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
         seq = np.random.default_rng(42).uniform(0.2, 2.2, size=(90, NUM_ANGLES)).astype(np.float32)
 
         probs_elk, q_elk = predict(model, seq, expected_exercise="ELK")
-        probs_sfl, q_sfl = predict(model, seq, expected_exercise="SFL")
+        probs_sfe, q_sfe = predict(model, seq, expected_exercise="SFE")
         probs_auto, _ = predict(model, seq, expected_exercise=None)
 
+        self.assertEqual(len(probs_elk["exercise"]), 4)
         # Nhánh dự đoán tên bài tập độc lập 100% với expected_exercise
-        np.testing.assert_allclose(probs_elk["exercise"], probs_sfl["exercise"], atol=1e-7)
+        np.testing.assert_allclose(probs_elk["exercise"], probs_sfe["exercise"], atol=1e-7)
         np.testing.assert_allclose(probs_elk["exercise"], probs_auto["exercise"], atol=1e-7)
 
-        # Các nhánh bắt lỗi thay đổi khi đổi bài tập điều kiện (ELK vs SFL)
+        # Các nhánh bắt lỗi thay đổi khi đổi bài tập điều kiện (ELK vs SFE)
         self.assertFalse(
-            np.allclose(probs_elk["global_evaluation"], probs_sfl["global_evaluation"], atol=1e-5)
+            np.allclose(probs_elk["global_evaluation"], probs_sfe["global_evaluation"], atol=1e-5)
         )
         self.assertFalse(
-            np.allclose(probs_elk["error_type"], probs_sfl["error_type"], atol=1e-5)
+            np.allclose(probs_elk["error_type"], probs_sfe["error_type"], atol=1e-5)
         )
         self.assertIsNotNone(q_elk)
-        self.assertIsNotNone(q_sfl)
+        self.assertIsNotNone(q_sfe)
 
     def test_conditioned_fit_and_evaluate_with_condition_dropout(self):
         torch.manual_seed(11)
@@ -141,8 +143,10 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
     def test_frozen_backbone_preserves_model_v12_exercise_predictions_exactly(self):
         v12 = load_model(MODEL_V12)
         torch.manual_seed(99)
+        legacy_mappings = {**TASK_MAPPINGS, "exercise": LEGACY_8_EXERCISE_TO_ID}
         v15 = KeraalSharedBackbone(
             input_dim=12,
+            task_mappings=legacy_mappings,
             exercise_conditioned=True,
             use_error_branch=True,
             error_hidden_size=48,

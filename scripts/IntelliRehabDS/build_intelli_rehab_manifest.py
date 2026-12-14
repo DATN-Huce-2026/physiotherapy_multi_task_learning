@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Build manifest, Method 2 biomechanical multi-task targets, and subject-disjoint splits for IntelliRehabDS.
+"""Build manifest, Method 2 biomechanical multi-task targets, and subject-disjoint splits for IntelliRehabDS (SFE).
 
 This script scans the IntelliRehabDS dataset folder (`SkeletonData/Simplified` or `RawData`),
+filters for Gesture `6` (`SFE` - Bilateral Shoulder Forward Elevation) by default,
 extracts 3D Kinect v2 skeleton sequences, computes the 12 anatomical joint angles [90, 12],
-applies Method 2 (Rule-based Biomechanical Pseudo-labeling) to derive all 6 classification heads
-(`exercise`, `exercise_error_class`, `global_evaluation`, `error_type`, `severity`, `body_part`)
-and a normalized `quality` score in [0.0, 1.0], performs a stratified subject-disjoint
-train/validation/test split, and outputs 3 CSV files in `data/IntelliRehabDS/`.
+applies specialized SFE biomechanical pseudo-labeling (calibrated on Healthy Correct references)
+to derive all 6 classification heads (`exercise`, `exercise_error_class`, `global_evaluation`,
+`error_type`, `severity`, `body_part`) and a normalized `quality` score in [0.0, 1.0],
+performs a stratified subject-disjoint train/validation/test split, and outputs 3 CSV files
+in `data/IntelliRehabDS/`.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from rehab_mtl.features.angles import transform_kinect_sequence_to_angles  # noq
 
 DEFAULT_INTELLI_REHAB_ROOT = Path(r"D:\DATN\IntelliRehabDS")
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "IntelliRehabDS"
-DEFAULT_ALLOWED_GESTURES = ("2", "3", "4", "5", "6")
+DEFAULT_ALLOWED_GESTURES = ("6",)
 
 
 def _discover_skeleton_dir(irds_root: Path) -> Path:
@@ -102,6 +104,7 @@ def scan_intelli_rehab_dataset(
         frame_count = 0
         rom_deg: np.ndarray | None = None
         peak_deg: np.ndarray | None = None
+        min_deg: np.ndarray | None = None
 
         try:
             xyz = load_intelli_rehab_xyz(txt_path)
@@ -115,8 +118,11 @@ def scan_intelli_rehab_dataset(
                     target_length=90,
                 )
                 angles_deg = np.degrees(angles_rad)
-                rom_deg = angles_deg.max(axis=0) - angles_deg.min(axis=0)
                 peak_deg = angles_deg.max(axis=0)
+                min_deg = angles_deg.min(axis=0)
+                rom_deg = peak_deg - min_deg
+        except PermissionError:
+            raise
         except Exception:
             status = "corrupted_skeleton"
 
@@ -137,6 +143,7 @@ def scan_intelli_rehab_dataset(
                 "kinect_frame_count": frame_count,
                 "rom_deg": rom_deg,
                 "peak_deg": peak_deg,
+                "min_deg": min_deg,
                 "status": status,
             }
         )
@@ -145,46 +152,66 @@ def scan_intelli_rehab_dataset(
 
 
 def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
-    """Apply Method 2 (Rule-based Biomechanical Pseudo-labeling on 12 Joint Angles).
+    """Apply specialized SFE biomechanical pseudo-labeling on 12 Joint Angles.
 
-    1. Computes the reference baseline (mean & std of ROM and peak angles) from
-       all `Correct` (`correct_label == '1'`) samples for each exercise.
-    2. For `Correct` samples:
+    1. Computes the reference baseline (mean & std of ROM, peak, and min angles) exclusively
+       from Healthy `Correct` (`group == 'Healthy'` and `correct_label == '1'`) repetitions
+       so patient variability does not dilute standard deviation thresholds.
+    2. For `Correct` (`correct_label == '1'`) samples:
        - `global_evaluation = 'Correct'`, `exercise_error_class = 'Correct'`, `error_type = 'none'`
        - `severity` and `body_part` are masked out (`mask = false`, `not_applicable`) matching KERAAL
-       - `quality` score in [0.80, 0.98] based on closeness to the reference ROM and trunk stability.
-    3. For `Incorrect` (`correct_label != '1'`) samples:
-       - Evaluates standardized biomechanical deviations across 3 clinical axes:
-         * `Error1` (Insufficient active shoulder ROM / elevation deficit)
-         * `Error2` (Trunk tilt / spine flexion postural compensation -> `body_part = 'Spine'`)
-         * `Error3` (Excessive elbow bending, opposite arm movement, or bilateral asymmetry)
-       - Assigns `global_evaluation` (`Incomplete` when active shoulder ROM is severely truncated
-         or `correct_label == '3'`, otherwise `Incorrect`).
-       - Assigns `severity` (`SmallError` for moderate deviation, `LargeError` for severe deviation).
-       - Assigns continuous `quality` score in [0.22, 0.72] inversely proportional to deviation.
+       - `quality` score in [0.80, 0.98] based on closeness to Healthy reference ROM and trunk stability.
+    3. For `Incorrect` (`correct_label != '1'`) samples of `SFE` (Bilateral Shoulder Forward Elevation):
+       - Separates 3 clinically distinct failure modes:
+         * `Error1` (`BothArms`): Insufficient bilateral shoulder elevation / truncated ROM
+           (`corr == '3'`, mean shoulder ROM < 26 deg, or low peak elevation without trunk/asymmetry override).
+         * `Error2` (`Spine`): Spine arching (`spine_flexion` drop) or excessive trunk lean/tilt
+           compensation (`trunk_tilt` peak >= 16.5 deg or excursion >= 10.0 deg).
+         * `Error3` (`BothArms`): Asymmetric left-right arm elevation (`|peak_L - peak_R|` or
+           `|rom_L - rom_R| >= 18 deg`) or failure to extend elbows straight during overhead lift
+           (`el_max < 145 deg` when arms are actively raised).
     """
-    valid_samples = [s for s in samples if s["status"] == "ok" and s["rom_deg"] is not None]
+    valid_samples = [
+        s
+        for s in samples
+        if s["status"] == "ok"
+        and s["rom_deg"] is not None
+        and s["peak_deg"] is not None
+        and s["min_deg"] is not None
+    ]
     baselines: dict[str, dict[str, np.ndarray]] = {}
 
     exercises = sorted({s["exercise_code"] for s in valid_samples})
     for ex in exercises:
-        c_roms = np.stack(
-            [s["rom_deg"] for s in valid_samples if s["exercise_code"] == ex and s["correct_label"] == "1"],
-            axis=0,
-        )
-        c_peaks = np.stack(
-            [s["peak_deg"] for s in valid_samples if s["exercise_code"] == ex and s["correct_label"] == "1"],
-            axis=0,
-        )
+        healthy_correct = [
+            s
+            for s in valid_samples
+            if s["exercise_code"] == ex
+            and s["correct_label"] == "1"
+            and s["group"] == "Healthy"
+        ]
+        ref_pool = healthy_correct or [
+            s for s in valid_samples if s["exercise_code"] == ex and s["correct_label"] == "1"
+        ]
+        c_roms = np.stack([s["rom_deg"] for s in ref_pool], axis=0)
+        c_peaks = np.stack([s["peak_deg"] for s in ref_pool], axis=0)
+        c_mins = np.stack([s["min_deg"] for s in ref_pool], axis=0)
         baselines[ex] = {
             "rom_mean": c_roms.mean(axis=0),
             "rom_std": np.maximum(c_roms.std(axis=0), 1.0),
             "peak_mean": c_peaks.mean(axis=0),
             "peak_std": np.maximum(c_peaks.std(axis=0), 1.0),
+            "min_mean": c_mins.mean(axis=0),
+            "min_std": np.maximum(c_mins.std(axis=0), 1.0),
         }
 
     for s in samples:
-        if s["status"] != "ok" or s["rom_deg"] is None:
+        if (
+            s["status"] != "ok"
+            or s["rom_deg"] is None
+            or s["peak_deg"] is None
+            or s["min_deg"] is None
+        ):
             s["quality_score_normalized"] = None
             s["derived_targets"] = {}
             continue
@@ -193,24 +220,15 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
         corr = s["correct_label"]
         rom = s["rom_deg"]
         peak = s["peak_deg"]
+        min_deg = s["min_deg"]
         b = baselines[ex]
 
         if corr == "1":
-            # Measure mild natural variation from reference mean for continuous quality score
-            if ex == "SFL":
-                sh_z = max(0.0, float((b["rom_mean"][12] - rom[12]) / b["rom_std"][12]))
-            elif ex == "SAL":
-                sh_z = max(0.0, float((b["rom_mean"][2] - rom[2]) / b["rom_std"][2]))
-            elif ex == "SFR":
-                sh_z = max(0.0, float((b["rom_mean"][13] - rom[13]) / b["rom_std"][13]))
-            elif ex == "SAR":
-                sh_z = max(0.0, float((b["rom_mean"][3] - rom[3]) / b["rom_std"][3]))
-            else:  # SFE
-                sh_z = max(
-                    0.0,
-                    float((b["rom_mean"][12] - rom[12]) / b["rom_std"][12]),
-                    float((b["rom_mean"][13] - rom[13]) / b["rom_std"][13]),
-                )
+            sh_z = max(
+                0.0,
+                float((b["rom_mean"][2] - rom[2]) / b["rom_std"][2]),
+                float((b["rom_mean"][3] - rom[3]) / b["rom_std"][3]),
+            )
             trunk_z = max(0.0, float((rom[11] - b["rom_mean"][11]) / b["rom_std"][11]))
             dev = 0.7 * sh_z + 0.3 * trunk_z
             quality = float(np.clip(0.95 - 0.05 * dev, 0.80, 0.98))
@@ -237,84 +255,77 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
                 "body_part_resolution": "not_applicable",
                 "quality_target": f"{quality:.4f}",
                 "quality_mask": "true",
-                "quality_resolution": "method2_biomechanical_quality",
+                "quality_resolution": "sfe_healthy_reference_quality",
             }
             continue
 
-        # Incorrect / poorly executed repetition (Method 2 biomechanical analysis with 14 angles)
-        if ex in ("SFL", "SAL"):
-            # SFL uses left_shoulder_forward (idx 12), SAL uses lateral left_shoulder (idx 2)
-            sh_idx = 12 if ex == "SFL" else 2
-            el_idx, opp_sh, opp_el = 0, (13 if ex == "SFL" else 3), 1
-            active_bp = "LeftArm"
-            z_rom = float((b["rom_mean"][sh_idx] - rom[sh_idx]) / b["rom_std"][sh_idx])
-            z_el = float(
-                max(
-                    (rom[el_idx] - b["rom_mean"][el_idx]) / b["rom_std"][el_idx],
-                    (rom[opp_sh] - b["rom_mean"][opp_sh]) / b["rom_std"][opp_sh] * 0.85,
-                    (rom[opp_el] - b["rom_mean"][opp_el]) / b["rom_std"][opp_el] * 0.75,
-                )
-            )
-        elif ex in ("SFR", "SAR"):
-            # SFR uses right_shoulder_forward (idx 13), SAR uses lateral right_shoulder (idx 3)
-            sh_idx = 13 if ex == "SFR" else 3
-            el_idx, opp_sh, opp_el = 1, (12 if ex == "SFR" else 2), 0
-            active_bp = "RightArm"
-            z_rom = float((b["rom_mean"][sh_idx] - rom[sh_idx]) / b["rom_std"][sh_idx])
-            z_el = float(
-                max(
-                    (rom[el_idx] - b["rom_mean"][el_idx]) / b["rom_std"][el_idx],
-                    (rom[opp_sh] - b["rom_mean"][opp_sh]) / b["rom_std"][opp_sh] * 0.85,
-                    (rom[opp_el] - b["rom_mean"][opp_el]) / b["rom_std"][opp_el] * 0.75,
-                )
-            )
-        else:  # SFE (Bilateral Shoulder Forward Elevation uses forward angles 12 & 13)
-            active_bp = "BothArms"
-            z_rom = float(
-                max(
-                    (b["rom_mean"][12] - rom[12]) / b["rom_std"][12],
-                    (b["rom_mean"][13] - rom[13]) / b["rom_std"][13],
-                )
-            )
-            asym = float(abs(rom[12] - rom[13]) / 10.0)
-            z_el = float(
-                max(
-                    (rom[0] - b["rom_mean"][0]) / b["rom_std"][0],
-                    (rom[1] - b["rom_mean"][1]) / b["rom_std"][1],
-                    asym,
-                )
-            )
+        # Specialized biomechanical error diagnosis for SFE (Bilateral Shoulder Forward Elevation)
+        mean_sh_rom = 0.5 * float(rom[2] + rom[3])
+        max_sh_peak = float(max(peak[2], peak[3]))
+        peak_asym = float(abs(peak[2] - peak[3]))
+        rom_asym = float(abs(rom[2] - rom[3]))
 
+        # 1. Error1: Bilateral / primary shoulder elevation ROM deficit
+        z_rom_mean = 0.5 * float(
+            (b["rom_mean"][2] - rom[2]) / b["rom_std"][2]
+            + (b["rom_mean"][3] - rom[3]) / b["rom_std"][3]
+        )
+        z_peak_deficit = float(
+            max(
+                (b["peak_mean"][2] - peak[2]) / b["peak_std"][2],
+                (b["peak_mean"][3] - peak[3]) / b["peak_std"][3],
+            )
+        )
+        z_err1 = max(z_rom_mean * 1.25, z_peak_deficit)
+        if corr == "3" or mean_sh_rom < 26.0:
+            # Repetition stopped early before overhead phase (elbow bend at waist is secondary)
+            z_err1 = max(z_err1, 2.40 + (26.0 - min(mean_sh_rom, 26.0)) / 10.0)
+        elif max_sh_peak < 114.0 and peak_asym < 15.0 and rom[11] < 9.5:
+            z_err1 = max(z_err1, 1.80)
+
+        # 2. Error2: Spine arching or trunk tilt postural compensation
         z_trunk = float(
             max(
                 (rom[11] - b["rom_mean"][11]) / b["rom_std"][11],
                 (peak[11] - b["peak_mean"][11]) / b["peak_std"][11],
-                (rom[10] - b["rom_mean"][10]) / b["rom_std"][10],
+                (b["min_mean"][10] - min_deg[10]) / b["min_std"][10],
             )
         )
 
+        # 3. Error3: Asymmetric arm elevation or bent elbows during overhead elevation
+        asym_score = max(peak_asym / 12.0, rom_asym / 13.0)
+        if mean_sh_rom >= 26.0:
+            min_el_peak = float(min(peak[0], peak[1]))
+            elbow_deficit_score = max(0.0, (152.0 - min_el_peak) / 14.0)
+        else:
+            elbow_deficit_score = 0.0
+        z_err3 = float(max(asym_score, elbow_deficit_score))
+
+        # Prevent mild wheelchair resting tilt from masking clear severe elbow flexion (>= 45 deg bend)
+        if mean_sh_rom >= 28.0 and float(max(peak[0], peak[1])) < 118.0:
+            z_err3 = max(z_err3, z_trunk + 0.35)
+
         error_scores = {
-            "Error1": z_rom,
-            "Error2": z_trunk,
-            "Error3": z_el,
+            "Error1": float(z_err1),
+            "Error2": float(z_trunk),
+            "Error3": float(z_err3),
         }
         error_type = max(error_scores, key=lambda k: error_scores[k])
         z_max = float(max(error_scores[error_type], 0.5))
 
-        if error_type == "Error1" and (z_rom > 1.40 or corr == "3"):
+        if error_type == "Error1" and (mean_sh_rom < 26.0 or z_err1 > 1.85 or corr == "3"):
             global_eval = "Incomplete"
         else:
             global_eval = "Incorrect"
 
-        # Balanced severity threshold: moderate deviations (< 1.65 sigma) -> SmallError, severe -> LargeError
-        if global_eval == "Incomplete" or z_max >= 1.65:
+        if global_eval == "Incomplete" or z_max >= 2.45:
             severity = "LargeError"
-            quality = float(np.clip(0.48 - 0.07 * (z_max - 1.5), 0.22, 0.48))
+            quality = float(np.clip(0.48 - 0.06 * (z_max - 2.2), 0.22, 0.48))
         else:
             severity = "SmallError"
-            quality = float(np.clip(0.72 - 0.12 * max(0.0, z_max - 0.5), 0.52, 0.72))
+            quality = float(np.clip(0.72 - 0.10 * max(0.0, z_max - 0.8), 0.52, 0.72))
 
-        body_part = "Spine" if error_type == "Error2" else active_bp
+        body_part = "Spine" if error_type == "Error2" else "BothArms"
 
         s["quality_score_normalized"] = quality
         s["derived_targets"] = {
@@ -323,22 +334,22 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
             "exercise_resolution": "gesture_filename_code",
             "exercise_error_class_target": error_type,
             "exercise_error_class_mask": "true",
-            "exercise_error_class_resolution": "method2_angle_deviation",
+            "exercise_error_class_resolution": "sfe_angle_deviation",
             "global_evaluation_target": global_eval,
             "global_evaluation_mask": "true",
-            "global_evaluation_resolution": "method2_angle_deviation",
+            "global_evaluation_resolution": "sfe_angle_deviation",
             "error_type_target": error_type,
             "error_type_mask": "true",
-            "error_type_resolution": "method2_angle_deviation",
+            "error_type_resolution": "sfe_angle_deviation",
             "severity_target": severity,
             "severity_mask": "true",
-            "severity_resolution": "method2_zscore_threshold",
+            "severity_resolution": "sfe_zscore_threshold",
             "body_part_target": body_part,
             "body_part_mask": "true",
-            "body_part_resolution": "method2_anatomical_rule",
+            "body_part_resolution": "sfe_anatomical_rule",
             "quality_target": f"{quality:.4f}",
             "quality_mask": "true",
-            "quality_resolution": "method2_biomechanical_quality",
+            "quality_resolution": "sfe_healthy_reference_quality",
         }
 
 
@@ -350,31 +361,109 @@ def split_subjects_stratified(
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
 ) -> dict[str, str]:
-    """Perform a strictly subject-disjoint stratified train/validation/test split across Patient/Healthy groups."""
+    """Perform a strictly subject-disjoint stratified train/validation/test split.
+
+    Stratifies subjects both by cohort (`Patient` vs `Healthy`) and by per-subject
+    error-class distribution (`Error1`, `Error2`, `Error3`) so that ~70% of error clips
+    land in `train` and all 3 error classes are represented across `train`, `validation`,
+    and `test` without any subject overlap.
+    """
     rng = random.Random(seed)
-    subjects_by_group: dict[str, set[str]] = defaultdict(set)
+    subject_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    subject_group: dict[str, str] = {}
     for s in samples:
-        subjects_by_group[s["group"]].add(s["subject_id"])
+        sid = s["subject_id"]
+        subject_samples[sid].append(s)
+        subject_group[sid] = s["group"]
+
+    error_subjects: list[str] = []
+    clean_subjects_by_group: dict[str, list[str]] = defaultdict(list)
+    for sid in sorted(subject_samples):
+        has_err = any(
+            (s.get("derived_targets") or {}).get("error_type_target", "none") != "none"
+            for s in subject_samples[sid]
+        )
+        if has_err:
+            error_subjects.append(sid)
+        else:
+            clean_subjects_by_group[subject_group[sid]].append(sid)
 
     subject_split_map: dict[str, str] = {}
 
-    for group_name, sub_set in sorted(subjects_by_group.items()):
-        sub_list = sorted(sub_set)
-        rng.shuffle(sub_list)
-        n = len(sub_list)
-
-        n_test = max(1, round(n * test_ratio)) if n >= 3 else 1
+    # 1. Stratify clean (correct-only) subjects within each cohort (Patient / Healthy)
+    for _, sub_list in sorted(clean_subjects_by_group.items()):
+        shuffled = list(sub_list)
+        rng.shuffle(shuffled)
+        n = len(shuffled)
+        if n == 0:
+            continue
+        n_test = max(1, round(n * test_ratio)) if n >= 3 else (1 if n == 2 else 0)
         n_val = max(1, round(n * val_ratio)) if n >= 3 else 0
-        n_train = n - n_test - n_val
-        if n_train <= 0:
-            n_train = 1
-            n_test = max(0, n - 1)
-
-        for sid in sub_list[:n_train]:
+        n_train = max(1, n - n_test - n_val)
+        for sid in shuffled[:n_train]:
             subject_split_map[sid] = "train"
-        for sid in sub_list[n_train : n_train + n_val]:
+        for sid in shuffled[n_train : n_train + n_val]:
             subject_split_map[sid] = "validation"
-        for sid in sub_list[n_train + n_val :]:
+        for sid in shuffled[n_train + n_val :]:
+            subject_split_map[sid] = "test"
+
+    # 2. Multi-label stratify error-bearing subjects so train/val/test all cover Error1/2/3
+    if error_subjects:
+        n_err = len(error_subjects)
+        n_test = max(1, round(n_err * test_ratio)) if n_err >= 3 else 0
+        n_val = max(1, round(n_err * val_ratio)) if n_err >= 3 else 0
+        n_train = max(1, n_err - n_test - n_val)
+
+        err_classes = ("Error1", "Error2", "Error3")
+        sub_err_counts: dict[str, dict[str, int]] = {}
+        total_err_by_cls = {c: 0 for c in err_classes}
+        for sid in error_subjects:
+            cnts = Counter(
+                (s.get("derived_targets") or {}).get("error_type_target", "none")
+                for s in subject_samples[sid]
+            )
+            sub_err_counts[sid] = {c: cnts.get(c, 0) for c in err_classes}
+            for c in err_classes:
+                total_err_by_cls[c] += sub_err_counts[sid][c]
+
+        total_err = max(1, sum(total_err_by_cls.values()))
+        target_ratios = {"train": train_ratio, "validation": val_ratio, "test": test_ratio}
+
+        best_perm: list[str] | None = None
+        best_cost = float("inf")
+        candidate_list = list(error_subjects)
+        for _ in range(512):
+            perm = list(candidate_list)
+            rng.shuffle(perm)
+            splits = {
+                "train": perm[:n_train],
+                "validation": perm[n_train : n_train + n_val],
+                "test": perm[n_train + n_val :],
+            }
+            cost = 0.0
+            for sp_name, sids in splits.items():
+                sp_total = sum(sum(sub_err_counts[x].values()) for x in sids)
+                cost += 4.0 * abs(sp_total / total_err - target_ratios[sp_name])
+                for c in err_classes:
+                    cls_tot = total_err_by_cls[c]
+                    if cls_tot == 0:
+                        continue
+                    sp_c = sum(sub_err_counts[x][c] for x in sids)
+                    cost += abs(sp_c / cls_tot - target_ratios[sp_name])
+                    if sp_name == "train" and sp_c == 0:
+                        cost += 50.0
+                    elif sp_name in ("validation", "test") and cls_tot >= 3 and sp_c == 0:
+                        cost += 5.0
+            if cost < best_cost:
+                best_cost = cost
+                best_perm = perm
+
+        assert best_perm is not None
+        for sid in best_perm[:n_train]:
+            subject_split_map[sid] = "train"
+        for sid in best_perm[n_train : n_train + n_val]:
+            subject_split_map[sid] = "validation"
+        for sid in best_perm[n_train + n_val :]:
             subject_split_map[sid] = "test"
 
     return subject_split_map
@@ -411,7 +500,7 @@ def main() -> int:
         "--gestures",
         nargs="+",
         default=list(DEFAULT_ALLOWED_GESTURES),
-        help="Gesture labels to include (default: 2 3 4 5 6)",
+        help="Gesture labels to include (default: 6 -> SFE)",
     )
     parser.add_argument(
         "--seed",

@@ -96,6 +96,9 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
     joints = np.asarray(frame, dtype=np.float32).reshape(25, 3)
     vertical_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     spine_vec = joints[SPINE_SHOULDER] - joints[SPINE_BASE]
+    shoulder_lr_vec = joints[SHOULDER_RIGHT] - joints[SHOULDER_LEFT]
+    # Pháp tuyến hướng thẳng ra phía trước ngực người tập (bất biến với góc xoay người)
+    chest_forward_vec = np.cross(spine_vec, shoulder_lr_vec)
 
     # Hệ trục cục bộ của thân người trên mặt phẳng ngang (XZ) để đo xoay và tách nghiêng ngang / trước-sau
     hip_axis = joints[HIP_RIGHT] - joints[HIP_LEFT]

@@ -58,11 +58,11 @@ MAX_INTERPOLATION_GAP_SECONDS = 0.5
 
 
 def _default_model_path() -> Path:
-    for name in ("Model v17", "Model v16", "Model v15"):
+    for name in ("Model v18", "Model v17", "Model v16", "Model v15"):
         candidate = PROJECT_ROOT / "artifacts" / name / "best_model.pt"
         if candidate.is_file():
             return candidate
-    return PROJECT_ROOT / "artifacts" / "Model v17" / "best_model.pt"
+    return PROJECT_ROOT / "artifacts" / "Model v18" / "best_model.pt"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

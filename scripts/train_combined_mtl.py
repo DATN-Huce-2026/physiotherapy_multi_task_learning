@@ -436,8 +436,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v17",
-        help="Directory to save model checkpoints and logs (default: artifacts/Model v17)",
+        default=PROJECT_ROOT / "artifacts" / "Model v18",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v18)",
     )
     parser.add_argument(
         "--preload",
@@ -495,8 +495,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sfe-error-oversample",
         type=int,
-        default=4,
-        help="Repeat factor for SFE error clips in IntelliRehabDS train split (default: 4, set 1 to disable)",
+        default=2,
+        help="Repeat factor for SFE error clips in IntelliRehabDS train split (default: 2, set 1 to disable)",
     )
     # [BỔ SUNG MỚI]: Cấu hình 15 góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(

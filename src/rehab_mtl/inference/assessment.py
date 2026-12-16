@@ -36,10 +36,14 @@ LEGACY_8_EXERCISE_LABELS: tuple[str, ...] = tuple(
 CORRECT_HEADS = ("global_evaluation", "exercise_error_class", "error_type")
 ERROR_CODES = ("Error1", "Error2", "Error3", "Other")
 DEFAULT_PASS_SCORE = 40.0
+EXERCISE_PASS_SCORES: dict[str, float] = {
+    "RTK": 42.0,
+    "SFE": 55.0,
+}
 DEFAULT_MIN_ERROR_CONFIDENCE = 0.40
 DEFAULT_MIN_EXERCISE_CONFIDENCE = 0.60
 DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE = 0.88
-MIN_LENIENT_CORRECTNESS = 30.0
+MIN_LENIENT_CORRECTNESS = 35.0
 DEFAULT_QUALITY_WEIGHT = 0.5
 DEFAULT_SCORING_MODE = "penalty"
 VALID_SCORING_MODES = ("penalty", "strict")
@@ -127,7 +131,7 @@ def assess(
     exercise_mode: str = "verify",
     conditioned: bool = False,
     wrong_exercise_confidence: float = DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
-    pass_score: float = DEFAULT_PASS_SCORE,
+    pass_score: float | None = None,
     min_error_confidence: float = DEFAULT_MIN_ERROR_CONFIDENCE,
     min_exercise_confidence: float = DEFAULT_MIN_EXERCISE_CONFIDENCE,
     quality_weight: float = DEFAULT_QUALITY_WEIGHT,
@@ -147,7 +151,7 @@ def assess(
         raise ValueError(f"exercise_mode phải là một trong {VALID_EXERCISE_MODES}")
     if exercise_mode == "selected" and expected_exercise is None:
         raise ValueError("Chế độ selected cần expected_exercise")
-    if not 0 < pass_score < 100:
+    if pass_score is not None and not 0 < pass_score < 100:
         raise ValueError("pass_score phải nằm trong (0, 100)")
     if not 0 <= min_error_confidence <= 1:
         raise ValueError("min_error_confidence phải nằm trong [0, 1]")
@@ -194,13 +198,19 @@ def assess(
             f"là {exercise_conf:.0%}. Các nhánh lỗi chưa nhận bài đã chọn làm đầu vào; "
             "chế độ này không bảo đảm xác định đúng lỗi kỹ thuật."
         )
-    if not use_conditioned and exercise in EXERCISE_PRIOR_CALIBRATION:
+    if exercise in EXERCISE_PRIOR_CALIBRATION:
         for task, multipliers in EXERCISE_PRIOR_CALIBRATION[exercise].items():
             if task in probs and len(probs[task]) == len(multipliers):
                 scaled = probs[task] * np.asarray(multipliers, dtype=float)
                 total = float(scaled.sum())
                 if total > 1e-12:
                     probs[task] = scaled / total
+
+    effective_pass_score = (
+        float(pass_score)
+        if pass_score is not None
+        else EXERCISE_PASS_SCORES.get(exercise, DEFAULT_PASS_SCORE)
+    )
 
     exercise_name = descriptions["exercise_names"].get(exercise, exercise)
     predicted_name = descriptions["exercise_names"].get(predicted_exercise, predicted_exercise)
@@ -253,7 +263,7 @@ def assess(
                 "grade": grade_of(0.0),
                 "correctness": 0.0,
                 "quality": None,
-                "pass_score": pass_score,
+                "pass_score": effective_pass_score,
                 "min_error_confidence": min_error_confidence,
                 "min_exercise_confidence": min_exercise_confidence,
                 "scoring_mode": scoring_mode,
@@ -295,7 +305,7 @@ def assess(
                 "grade": grade_of(0.0),
                 "correctness": 0.0,
                 "quality": None,
-                "pass_score": pass_score,
+                "pass_score": effective_pass_score,
                 "min_error_confidence": min_error_confidence,
                 "min_exercise_confidence": min_exercise_confidence,
                 "scoring_mode": scoring_mode,
@@ -334,7 +344,7 @@ def assess(
                 "grade": None,
                 "correctness": None,
                 "quality": None,
-                "pass_score": pass_score,
+                "pass_score": effective_pass_score,
                 "min_error_confidence": min_error_confidence,
                 "min_exercise_confidence": min_exercise_confidence,
                 "scoring_mode": scoring_mode,
@@ -366,12 +376,12 @@ def assess(
     description = descriptions["errors"].get(exercise, {}).get(error_code, error_code)
 
     # 3 tầng lọc:
-    # Tầng 1: Đạt ngưỡng chuẩn pass_score
-    if correctness >= pass_score:
+    # Tầng 1: Đạt ngưỡng chuẩn effective_pass_score
+    if correctness >= effective_pass_score:
         passed = True
         is_lenient_pass = False
         error_info = None
-    # Tầng 2: Châm chước nếu lỗi nhẹ, độ tin cậy lỗi thấp (< min_error_confidence) và độ đúng >= 30%
+    # Tầng 2: Châm chước nếu lỗi nhẹ, độ tin cậy lỗi thấp (< min_error_confidence) và độ đúng >= 35%
     elif (
         error_conf < min_error_confidence
         and severity == "SmallError"
@@ -384,7 +394,7 @@ def assess(
         warnings.append(
             f"Nhắc nhở nhẹ: {description} (độ tin cậy lỗi {error_conf:.0%})."
         )
-    # Tầng 3: Phán SAI (lỗi nặng LargeError, lỗi rõ ràng error_conf >= min_error_confidence, hoặc độ đúng < 30%)
+    # Tầng 3: Phán SAI (lỗi nặng LargeError, lỗi rõ ràng error_conf >= min_error_confidence, hoặc độ đúng < 35%)
     else:
         passed = False
         is_lenient_pass = False
@@ -454,9 +464,9 @@ def assess(
     # Tính điểm phân loại
     if scoring_mode == "penalty":
         if passed and not is_lenient_pass:
-            norm = max(100.0 - pass_score, 1e-12)
+            norm = max(100.0 - effective_pass_score, 1e-12)
             classification_score = 90.0 + 10.0 * float(
-                np.clip((correctness - pass_score) / norm, 0.0, 1.0)
+                np.clip((correctness - effective_pass_score) / norm, 0.0, 1.0)
             )
         elif is_lenient_pass:
             # Điểm châm chước: trừ điểm nhẹ theo SmallError để rơi vào thang Khá/Đạt (65-85)

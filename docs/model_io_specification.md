@@ -34,7 +34,7 @@ Hệ thống linh hoạt nhận **Video / Luồng Frame ảnh** hoặc **Chuỗi
 - **Chuẩn sử dụng**:
   1. **Đầu vào từ Camera / Client**: **MediaPipe Pose (BlazePose) 33 điểm 3D** (`pose_world_landmarks`, tọa độ thực `x, y, z` tính bằng mét + độ rõ `visibility`). Cần thấy rõ 14 khớp chính (2 vai, 2 khuỷu tay, 2 cổ tay, 2 hông, 2 gối, 2 cổ chân, 2 mũi chân với `visibility >= 0.5`).
   2. **Bước chuyển đổi trung gian**: Hệ thống ánh xạ từ **33 điểm MediaPipe $\rightarrow$ 25 khớp chuẩn Kinect v2** (`[T, 25, 3]`).
-  3. **Đầu vào thực tế của mạng Neural (Model v12+)**: Từ chuỗi $T$ frames của 25 khớp Kinect, hệ thống trích xuất **14 góc khớp giải phẫu 3D** (khuỷu tay, vai, háng, gối, cổ chân trái/phải, độ gập cột sống, độ nghiêng thân mình, cộng thêm 2 góc hướng nâng vai trước ngực để phân biệt `SFL`/`SFR` với `SAL`/`SAR`) và nội suy tuyến tính co/giãn về **chuỗi cố định $N = 90$ frames** (Tensor kích thước `[90, 14]`). *(Hỗ trợ tương thích ngược với model cũ dùng 12 góc `[90, 12]` hoặc tọa độ `[T, 75]`).*
+  3. **Đầu vào thực tế của mạng Neural (Model v17+)**: Từ chuỗi $T$ frames của 25 khớp Kinect, hệ thống trích xuất **15 góc khớp giải phẫu 3D** (12 góc khớp cơ bản + `torso_twist` tách xoay thân và `trunk_lateral_tilt` / `trunk_sagittal_lean` tách nghiêng ngang với ngửa trước-sau) và nội suy tuyến tính co/giãn về **chuỗi cố định $N = 90$ frames** (Tensor kích thước `[90, 15]`). *(Hỗ trợ tương thích ngược với model cũ dùng 12 góc `[90, 12]` hoặc tọa độ `[T, 75]`).*
 
 ---
 

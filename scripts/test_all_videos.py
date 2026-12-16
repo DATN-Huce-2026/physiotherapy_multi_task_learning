@@ -894,7 +894,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
         help="Ngưỡng nhận diện bài khác để báo WrongExercise trên model Exercise-Conditioned (mặc định: 0.88)",
     )
-    parser.add_argument("--pass-score", type=float, default=DEFAULT_PASS_SCORE)
+    parser.add_argument(
+        "--pass-score",
+        type=float,
+        default=None,
+        help="Ngưỡng độ đúng (0-100); bỏ trống để dùng ngưỡng mặc định theo từng bài tập",
+    )
     parser.add_argument(
         "--min-error-confidence",
         type=float,
@@ -1070,7 +1075,7 @@ def run_batch(args: argparse.Namespace) -> int:
         "video_mode": args.video_mode,
         "exercise_mode": args.exercise_mode,
         "scoring_mode": args.scoring_mode,
-        "pass_score": args.pass_score,
+        "pass_score": args.pass_score if args.pass_score is not None else "auto_per_exercise",
         "min_error_confidence": args.min_error_confidence,
         "quality_weight": args.quality_weight,
     }

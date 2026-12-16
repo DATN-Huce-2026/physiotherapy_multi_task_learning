@@ -436,8 +436,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v16",
-        help="Directory to save model checkpoints and logs (default: artifacts/Model v16)",
+        default=PROJECT_ROOT / "artifacts" / "Model v17",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v17)",
     )
     parser.add_argument(
         "--preload",
@@ -489,15 +489,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--balanced-sampling",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Balance sampling across (exercise, Correct/Error) pairs with WeightedRandomSampler (default: True)",
+        default=False,
+        help="Balance sampling across (exercise, Correct/Error) pairs with WeightedRandomSampler (default: False; use --sfe-error-oversample instead)",
     )
-    # [BỔ SUNG MỚI]: Cấu hình góc lâm sàng và cố định 90 frames cho Joint MTL
+    parser.add_argument(
+        "--sfe-error-oversample",
+        type=int,
+        default=4,
+        help="Repeat factor for SFE error clips in IntelliRehabDS train split (default: 4, set 1 to disable)",
+    )
+    # [BỔ SUNG MỚI]: Cấu hình 15 góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(
         "--input-dim",
         type=int,
-        default=12,
-        help="Input feature dimension per frame (default: 12 joint angles)",
+        default=NUM_ANGLES,
+        help=f"Input feature dimension per frame (default: {NUM_ANGLES} joint angles)",
     )
     parser.add_argument(
         "--target-length",
@@ -706,6 +712,20 @@ def main() -> int:
             num_angles=dataset_num_angles,
             allowed_exercises=args.irds_exercises,
         )
+        if args.sfe_error_oversample > 1:
+            base_ids = list(irds_train.sample_ids)
+            extra_err_ids = [
+                sid
+                for sid in base_ids
+                if irds_train.target_rows.get(sid, {}).get("error_type_target", "none") != "none"
+            ]
+            if extra_err_ids:
+                irds_train.sample_ids = base_ids + extra_err_ids * (args.sfe_error_oversample - 1)
+                print(
+                    f"    * SFE Error Oversampling (x{args.sfe_error_oversample}): "
+                    f"+{len(extra_err_ids) * (args.sfe_error_oversample - 1)} error clips "
+                    f"-> IRDS train={len(irds_train)} clips"
+                )
         train_parts.append(irds_train)
         val_parts.append(irds_val)
         test_parts.append(irds_test)

@@ -58,11 +58,11 @@ MAX_INTERPOLATION_GAP_SECONDS = 0.5
 
 
 def _default_model_path() -> Path:
-    preferred = PROJECT_ROOT / "artifacts" / "Model v16" / "best_model.pt"
-    if preferred.is_file():
-        return preferred
-    fallback = PROJECT_ROOT / "artifacts" / "Model v15" / "best_model.pt"
-    return fallback if fallback.is_file() else preferred
+    for name in ("Model v17", "Model v16", "Model v15"):
+        candidate = PROJECT_ROOT / "artifacts" / name / "best_model.pt"
+        if candidate.is_file():
+            return candidate
+    return PROJECT_ROOT / "artifacts" / "Model v17" / "best_model.pt"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -104,7 +104,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
         help="Ngưỡng nhận diện bài khác để báo WrongExercise trên model Exercise-Conditioned (mặc định: 0.88)",
     )
-    parser.add_argument("--pass-score", type=float, default=DEFAULT_PASS_SCORE)
+    parser.add_argument(
+        "--pass-score",
+        type=float,
+        default=None,
+        help="Ngưỡng độ đúng (0-100); bỏ trống để dùng ngưỡng mặc định theo từng bài tập",
+    )
     parser.add_argument(
         "--min-error-confidence",
         type=float,

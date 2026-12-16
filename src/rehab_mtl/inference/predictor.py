@@ -76,8 +76,8 @@ def _prepare_inputs(
     """Chuẩn bị (tensor_in, lengths) khớp với input_dim của checkpoint."""
     seq = np.asarray(sequence, dtype=np.float32)
 
-    # Nếu mô hình học trên góc khớp (12 góc chuẩn hoặc biến thể số góc)
-    if model.input_dim in (NUM_ANGLES, 12, 14):
+    # Nếu mô hình học trên góc khớp (15 góc mới hoặc 12/14 góc các bản cũ)
+    if model.input_dim in (NUM_ANGLES, 12, 14, 15):
         if seq.ndim == 3 and seq.shape[1] == 25 and model.input_dim <= NUM_ANGLES:
             # Chuỗi [T, 25, 3] -> Chuyển thành góc và nội suy về 90 frames
             features = transform_kinect_sequence_to_angles(seq, target_length=90)[:, :model.input_dim]

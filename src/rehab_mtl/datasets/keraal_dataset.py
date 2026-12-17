@@ -75,13 +75,14 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
         target_length: int = 90,  # [BỔ SUNG MỚI]: Cố định độ dài chuỗi T=90 frames bằng interp1d
         num_angles: int | None = None,
         skeleton_source: str = "kinect",
+        mediapipe_world_dir: str | Path | None = None,
         allowed_exercises: Iterable[str] | None = None,
     ) -> None:
         super().__init__()
-        if skeleton_source not in {"kinect", "blazepose", "both"}:
+        valid_sources = {"kinect", "blazepose", "both", "mediapipe_world", "kinect_and_mediapipe"}
+        if skeleton_source not in valid_sources:
             raise ValueError(
-                f"invalid skeleton_source: {skeleton_source!r}; "
-                "expected 'kinect', 'blazepose', or 'both'"
+                f"invalid skeleton_source: {skeleton_source!r}; expected one of {sorted(valid_sources)}"
             )
         self.keraal_root = Path(keraal_root)
         self.manifest_path = Path(manifest_path)
@@ -95,6 +96,12 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
         self.target_length = target_length
         self.num_angles = num_angles
         self.skeleton_source = skeleton_source
+        if mediapipe_world_dir is not None:
+            self.mediapipe_world_dir = Path(mediapipe_world_dir)
+        elif (self.keraal_root / "mediapipe_world").is_dir():
+            self.mediapipe_world_dir = self.keraal_root / "mediapipe_world"
+        else:
+            self.mediapipe_world_dir = PROJECT_ROOT / "data" / "keraal" / "mediapipe_world"
         self.allowed_exercises: set[str] | None = (
             {ex.strip() for ex in allowed_exercises if ex and ex.strip()}
             if allowed_exercises is not None
@@ -137,7 +144,7 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
         self.entries: list[tuple[str, str]] = []
         skipped_blazepose = 0
         for sample_id in base_sample_ids:
-            if self.skeleton_source in {"kinect", "both"}:
+            if self.skeleton_source in {"kinect", "both", "kinect_and_mediapipe"}:
                 self.entries.append((sample_id, "kinect"))
             if self.skeleton_source in {"blazepose", "both"}:
                 blazepose_rel = (self.manifest_rows[sample_id].get("blazepose_path") or "").strip()
@@ -147,6 +154,10 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
                         self.entries.append((sample_id, "blazepose"))
                     else:
                         skipped_blazepose += 1
+            if self.skeleton_source in {"mediapipe_world", "kinect_and_mediapipe"}:
+                mp_file = self.mediapipe_world_dir / f"{sample_id}.npy"
+                if mp_file.is_file():
+                    self.entries.append((sample_id, "mediapipe_world"))
 
         self.sample_ids = [sample_id for sample_id, _ in self.entries]
         self._cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -176,6 +187,11 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
                 f"No valid BlazePose JSON files found under {self.keraal_root} "
                 f"for split={self.split!r}"
             )
+        if self.skeleton_source == "mediapipe_world" and not self.entries:
+            raise FileNotFoundError(
+                f"No MediaPipe .npy files found under {self.mediapipe_world_dir} "
+                f"for split={self.split!r}"
+            )
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -195,6 +211,7 @@ class KeraalMTLDataset(Dataset[dict[str, Any]]):
             self.keraal_root,
             relative_to_initial_spine_base=self.relative_to_initial_spine_base,
             skeleton_source=source,
+            mediapipe_world_dir=self.mediapipe_world_dir,
         )
 
         # [CHỈNH SỬA / BỔ SUNG]: Biến đổi đầu vào trước khi đưa vào mô hình

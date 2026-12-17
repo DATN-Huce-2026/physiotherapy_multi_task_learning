@@ -252,17 +252,35 @@ def load_blazepose_xyz(
     return frames_xyz
 
 
+def load_mediapipe_world_npy(path: str | Path) -> list[list[tuple[float, float, float]]]:
+    """Load pre-extracted MediaPipe world-to-Kinect ``[T, 25, 3]`` sequence from ``.npy``."""
+    path = Path(path)
+    arr = np.load(path, allow_pickle=False)
+    if arr.ndim != 3 or arr.shape[1:] != (JOINT_COUNT, 3) or arr.shape[0] < 2:
+        raise ValueError(
+            f"{path}: expected shape [T>=2, {JOINT_COUNT}, 3], got {arr.shape}"
+        )
+    if not bool(np.isfinite(arr).all()):
+        raise ValueError(f"{path}: contains non-finite coordinates")
+    return [
+        [(float(pt[0]), float(pt[1]), float(pt[2])) for pt in frame]
+        for frame in arr
+    ]
+
+
 def load_keraal_sample(
     row: dict[str, str],
     keraal_root: str | Path,
     *,
     relative_to_initial_spine_base: bool = False,
     skeleton_source: str = "kinect",
+    mediapipe_world_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Load one manifest row, preserving labels and optionally offsetting XYZ."""
-    if skeleton_source not in {"kinect", "blazepose"}:
+    if skeleton_source not in {"kinect", "blazepose", "mediapipe_world"}:
         raise ValueError(
-            f"invalid skeleton_source: {skeleton_source!r}; expected 'kinect' or 'blazepose'"
+            f"invalid skeleton_source: {skeleton_source!r}; "
+            "expected 'kinect', 'blazepose', or 'mediapipe_world'"
         )
     sample_id = row["sample_id"]
     root = Path(keraal_root)
@@ -276,6 +294,12 @@ def load_keraal_sample(
             raise ValueError(f"{sample_id}: invalid kinect_frame_count") from exc
 
         xyz = load_kinect_xyz(kinect_path, expected_frame_count=expected_frames)
+    elif skeleton_source == "mediapipe_world":
+        mp_root = Path(mediapipe_world_dir) if mediapipe_world_dir is not None else (root / "mediapipe_world")
+        mp_path = mp_root / f"{sample_id}.npy"
+        if not mp_path.is_file():
+            raise FileNotFoundError(f"{sample_id}: MediaPipe .npy not found: {mp_path}")
+        xyz = load_mediapipe_world_npy(mp_path)
     else:
         blazepose_path = _source_path(
             root, row.get("blazepose_path") or "", sample_id=sample_id, field="blazepose_path"
@@ -357,8 +381,9 @@ def load_keraal_mtl_sample(
     *,
     relative_to_initial_spine_base: bool = False,
     skeleton_source: str = "kinect",
+    mediapipe_world_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Join one Kinect/BlazePose sequence with its proposed multi-task targets by ID.
+    """Join one Kinect/BlazePose/MediaPipe sequence with its proposed multi-task targets by ID.
 
     Targets come from the review-only target preview CSV. A masked target is
     returned as ``None`` and its false mask is preserved for the training loss.
@@ -375,6 +400,7 @@ def load_keraal_mtl_sample(
         keraal_root,
         relative_to_initial_spine_base=relative_to_initial_spine_base,
         skeleton_source=skeleton_source,
+        mediapipe_world_dir=mediapipe_world_dir,
     )
     targets: dict[str, str | None] = {}
     target_masks: dict[str, bool] = {}

@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import math
 import sys
 from collections import Counter
-from collections.abc import Sized
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +31,7 @@ if sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper):
     except Exception:
         pass
 
-# Default weights balancing classification tasks (KERAAL) and quality regression (KiMoRe)
-# [CHỈNH SỬA / BỔ SUNG]: Tăng trọng số các task phát hiện lỗi và giảm nhẹ các task dễ (đã >94%)
+# Default weights balancing classification tasks (KERAAL/IRDS) and quality regression (KiMoRe)
 DEFAULT_TASK_WEIGHTS: dict[str, float] = {
     "exercise": 1.5,              
     "exercise_error_class": 1.2,  
@@ -43,14 +40,6 @@ DEFAULT_TASK_WEIGHTS: dict[str, float] = {
     "severity": 0.8,              # Mức độ nghiêm trọng
     "body_part": 0.5,             # Bộ phận cơ thể (đã đạt 96.8%)
     "quality": 1.0,               # Hồi quy chất lượng vận động KiMoRe
-}
-
-DEFAULT_CLASS_WEIGHTS: dict[str, torch.Tensor] = {
-    "global_evaluation": torch.tensor([0.70, 0.50, 1.80, 8.00], dtype=torch.float32),
-    "error_type": torch.tensor([0.65, 0.95, 0.70, 1.05, 8.00], dtype=torch.float32),
-    "body_part": torch.tensor([0.60, 0.80, 2.50, 5.00], dtype=torch.float32),
-    "severity": torch.tensor([0.80, 1.25], dtype=torch.float32),
-    "exercise_error_class": torch.tensor([0.85, 1.10, 0.90, 1.20], dtype=torch.float32),
 }
 
 
@@ -267,9 +256,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keraal-skeleton-source",
         type=str,
-        choices=["kinect", "blazepose", "both"],
+        choices=["kinect", "blazepose", "both", "mediapipe_world", "kinect_and_mediapipe"],
         default="kinect",
-        help="KERAAL skeleton source: 'kinect' (default), 'blazepose', or 'both'",
+        help="KERAAL skeleton source: 'kinect' (default), 'mediapipe_world', 'kinect_and_mediapipe', 'blazepose', or 'both'",
+    )
+    parser.add_argument(
+        "--keraal-mediapipe-dir",
+        type=Path,
+        default=None,
+        help="Directory containing extracted KERAAL MediaPipe .npy files (default: <keraal-root>/mediapipe_world)",
     )
     parser.add_argument(
         "--keraal-exercises",
@@ -436,8 +431,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "artifacts" / "Model v18",
-        help="Directory to save model checkpoints and logs (default: artifacts/Model v18)",
+        default=PROJECT_ROOT / "artifacts" / "Model v20",
+        help="Directory to save model checkpoints and logs (default: artifacts/Model v20)",
     )
     parser.add_argument(
         "--preload",
@@ -498,7 +493,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2,
         help="Repeat factor for SFE error clips in IntelliRehabDS train split (default: 2, set 1 to disable)",
     )
-    # [BỔ SUNG MỚI]: Cấu hình 15 góc lâm sàng và cố định 90 frames cho Joint MTL
+    # [BỔ SUNG MỚI]: Cấu hình 14 góc lâm sàng và cố định 90 frames cho Joint MTL
     parser.add_argument(
         "--input-dim",
         type=int,
@@ -604,6 +599,7 @@ def main() -> int:
         target_length=target_length,
         num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
+        mediapipe_world_dir=args.keraal_mediapipe_dir,
         allowed_exercises=args.keraal_exercises,
     )
     keraal_val = KeraalMTLDataset(
@@ -617,6 +613,7 @@ def main() -> int:
         target_length=target_length,
         num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
+        mediapipe_world_dir=args.keraal_mediapipe_dir,
         allowed_exercises=args.keraal_exercises,
     )
     keraal_test = KeraalMTLDataset(
@@ -630,6 +627,7 @@ def main() -> int:
         target_length=target_length,
         num_angles=dataset_num_angles,
         skeleton_source=args.keraal_skeleton_source,
+        mediapipe_world_dir=args.keraal_mediapipe_dir,
         allowed_exercises=args.keraal_exercises,
     )
 

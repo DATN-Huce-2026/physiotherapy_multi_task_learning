@@ -1,8 +1,7 @@
-"""Trích xuất 15 góc khớp sinh cơ học và chuẩn hóa chiều dài chuỗi (T=90 frames).
+"""Trích xuất 14 góc khớp sinh cơ học và chuẩn hóa chiều dài chuỗi (T=90 frames).
 
-[BỔ SUNG MỚI THEO YÊU CẦU]:
-1. Chuyển đổi chuỗi tọa độ skeleton (25 khớp x 3 = 75 tọa độ) sang 15 góc giải phẫu chính
-   (12 góc khớp cơ bản + 3 góc tách hướng thân: torso_twist, trunk_lateral_tilt, trunk_sagittal_lean).
+1. Chuyển đổi chuỗi tọa độ skeleton (25 khớp x 3 = 75 tọa độ) sang 14 góc giải phẫu chính
+   (12 góc khớp cơ bản + `torso_twist` + `trunk_lateral_tilt`).
 2. Đồng bộ thời gian: Sử dụng scipy.interpolate.interp1d để nội suy co/giãn chuỗi về cố định T=90 frames.
 """
 
@@ -36,7 +35,7 @@ ANKLE_RIGHT = 18
 FOOT_RIGHT = 19
 SPINE_SHOULDER = 20
 
-# Danh sách tên 15 góc giải phẫu (12 góc gốc + 3 góc tách xoay/nghiêng thân)
+# Danh sách tên 14 góc giải phẫu (12 góc gốc + 2 góc tách xoay/nghiêng ngang thân)
 ANGLE_NAMES = (
     "left_elbow",           # 1. Khuỷu tay trái
     "right_elbow",          # 2. Khuỷu tay phải
@@ -52,7 +51,6 @@ ANGLE_NAMES = (
     "trunk_tilt",           # 12. Nghiêng thân mình tổng hợp so với phương thẳng đứng Y
     "torso_twist",          # 13. Góc xoay thân giữa trục 2 vai và trục 2 hông trên mặt phẳng ngang XZ (tách ELK vs RTK)
     "trunk_lateral_tilt",   # 14. Góc nghiêng thân sang bên trên mặt phẳng trán (X, Y)
-    "trunk_sagittal_lean",  # 15. Góc ngửa/đổ thân trước-sau trên mặt phẳng đứng dọc (Y, Z), trung tính ~pi/2
 )
 NUM_ANGLES = len(ANGLE_NAMES)
 
@@ -86,12 +84,12 @@ def calculate_angle_3d(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
 
 
 def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
-    """[BỔ SUNG]: Chuyển 1 frame tọa độ Kinect sang vector 15 góc sinh cơ học.
+    """Chuyển 1 frame tọa độ Kinect sang vector 14 góc sinh cơ học.
 
     Tham số:
         frame: Mảng shape [25, 3] hoặc [75] chứa tọa độ XYZ của 25 khớp Kinect.
     Trả về:
-        Mảng numpy shape [15] kiểu float32 chứa 15 góc lâm sàng.
+        Mảng numpy shape [14] kiểu float32 chứa 14 góc lâm sàng.
     """
     joints = np.asarray(frame, dtype=np.float32).reshape(25, 3)
     vertical_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
@@ -100,7 +98,7 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
     # Pháp tuyến hướng thẳng ra phía trước ngực người tập (bất biến với góc xoay người)
     chest_forward_vec = np.cross(spine_vec, shoulder_lr_vec)
 
-    # Hệ trục cục bộ của thân người trên mặt phẳng ngang (XZ) để đo xoay và tách nghiêng ngang / trước-sau
+    # Hệ trục cục bộ của thân người trên mặt phẳng ngang (XZ) để đo xoay và nghiêng ngang
     hip_axis = joints[HIP_RIGHT] - joints[HIP_LEFT]
     shoulder_axis = joints[SHOULDER_RIGHT] - joints[SHOULDER_LEFT]
     hip_xz = np.array([hip_axis[0], 0.0, hip_axis[2]], dtype=np.float32)
@@ -117,15 +115,9 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
             if sh_xz_norm >= 1e-6
             else np.array([1.0, 0.0, 0.0], dtype=np.float32)
         )
-    # Vector hướng ra phía trước thân người (vuông góc vertical_up và right_xz)
-    forward_xz = np.cross(vertical_up, right_xz)
     lat_comp = float(np.dot(spine_vec, right_xz))
-    sag_comp = float(np.dot(spine_vec, forward_xz))
     up_comp = float(np.dot(spine_vec, vertical_up))
     trunk_lateral_tilt = float(np.arctan2(abs(lat_comp), max(abs(up_comp), 1e-6)))
-    trunk_sagittal_lean = float(
-        np.clip(np.pi / 2.0 + np.arctan2(sag_comp, max(abs(up_comp), 1e-6)), 0.0, np.pi)
-    )
 
     angles = [
         # 1. Khuỷu tay trái: ShoulderLeft(4) - ElbowLeft(5) - WristLeft(6)
@@ -156,8 +148,6 @@ def extract_angles_from_kinect_frame(frame: np.ndarray) -> np.ndarray:
         torso_twist,
         # 14. Nghiêng thân sang bên trên mặt phẳng trán
         trunk_lateral_tilt,
-        # 15. Ngửa/đổ thân trước-sau trên mặt phẳng đứng dọc
-        trunk_sagittal_lean,
     ]
     return np.array(angles, dtype=np.float32)
 

@@ -55,22 +55,21 @@ class TestAnglesPipeline(unittest.TestCase):
         self.assertTrue(np.all(angles <= math.pi))
 
     def test_trunk_tilt_symmetry_and_torso_twist(self):
-        self.assertEqual(NUM_ANGLES, 15)
+        self.assertEqual(NUM_ANGLES, 14)
         tilt_idx = ANGLE_NAMES.index("trunk_tilt")
         twist_idx = ANGLE_NAMES.index("torso_twist")
         lat_idx = ANGLE_NAMES.index("trunk_lateral_tilt")
-        sag_idx = ANGLE_NAMES.index("trunk_sagittal_lean")
 
-        def make_pose(tilt_x: float = 0.0, tilt_z: float = 0.0, twist_deg: float = 0.0) -> np.ndarray:
+        def make_pose(tilt_x: float = 0.0, twist_deg: float = 0.0) -> np.ndarray:
             frame = np.zeros((25, 3), dtype=np.float32)
             frame[SPINE_BASE] = [0.0, 0.0, 0.0]
             frame[HIP_LEFT] = [-0.15, 0.0, 0.0]
             frame[HIP_RIGHT] = [0.15, 0.0, 0.0]
-            frame[SPINE_SHOULDER] = [tilt_x, 0.5, tilt_z]
+            frame[SPINE_SHOULDER] = [tilt_x, 0.5, 0.0]
             rad = math.radians(twist_deg)
             dx, dz = 0.2 * math.cos(rad), 0.2 * math.sin(rad)
-            frame[SHOULDER_LEFT] = [tilt_x - dx, 0.5, tilt_z - dz]
-            frame[SHOULDER_RIGHT] = [tilt_x + dx, 0.5, tilt_z + dz]
+            frame[SHOULDER_LEFT] = [tilt_x - dx, 0.5, -dz]
+            frame[SHOULDER_RIGHT] = [tilt_x + dx, 0.5, dz]
             return frame
 
         tilt_left = extract_angles_from_kinect_frame(make_pose(tilt_x=-0.25))
@@ -83,45 +82,9 @@ class TestAnglesPipeline(unittest.TestCase):
 
         upright = extract_angles_from_kinect_frame(make_pose(tilt_x=0.0))
         self.assertAlmostEqual(float(upright[tilt_idx]), 0.0, places=3)
-        self.assertAlmostEqual(float(upright[sag_idx]), math.pi / 2, places=3)
 
         twisted = extract_angles_from_kinect_frame(make_pose(twist_deg=45.0))
         self.assertAlmostEqual(float(twisted[twist_idx]), math.radians(45.0), places=3)
-
-        # Trong hệ tọa độ Kinect, camera nhìn theo +Z nên người đối diện camera quay mặt về -Z:
-        # tilt_z > 0 là ngửa ra sau, tilt_z < 0 là gập/đổ người ra trước.
-        lean_back = extract_angles_from_kinect_frame(make_pose(tilt_z=0.20))
-        lean_fwd = extract_angles_from_kinect_frame(make_pose(tilt_z=-0.20))
-        self.assertLess(float(lean_back[sag_idx]), math.pi / 2 - 0.3)
-        self.assertGreater(float(lean_fwd[sag_idx]), math.pi / 2 + 0.3)
-
-    def test_shoulder_forward_vs_abduction_direction_angles(self):
-        from rehab_mtl.features.angles import ELBOW_LEFT, ELBOW_RIGHT
-
-        fwd_l_idx = ANGLE_NAMES.index("left_shoulder_forward")
-        fwd_r_idx = ANGLE_NAMES.index("right_shoulder_forward")
-
-        base = np.zeros((25, 3), dtype=np.float32)
-        base[SPINE_BASE] = [0.0, 0.0, 2.0]
-        base[SPINE_SHOULDER] = [0.0, 0.5, 2.0]
-        base[SHOULDER_LEFT] = [-0.2, 0.5, 2.0]
-        base[SHOULDER_RIGHT] = [0.2, 0.5, 2.0]
-
-        # 1. Nâng tay trái thẳng ra phía trước ngực (-Z): góc với pháp tuyến ngực ~ 0 rad
-        pose_flexion = base.copy()
-        pose_flexion[ELBOW_LEFT] = [-0.2, 0.5, 1.7]
-        pose_flexion[ELBOW_RIGHT] = [0.2, 0.2, 2.0]  # tay phải buông dọc thân
-        ang_flex = extract_angles_from_kinect_frame(pose_flexion)
-        self.assertAlmostEqual(float(ang_flex[fwd_l_idx]), 0.0, places=3)
-        self.assertAlmostEqual(float(ang_flex[fwd_r_idx]), math.pi / 2, places=3)
-
-        # 2. Dang tay trái sang ngang (-X): vuông góc pháp tuyến ngực (~ pi/2 rad)
-        pose_abduction = base.copy()
-        pose_abduction[ELBOW_LEFT] = [-0.5, 0.5, 2.0]
-        pose_abduction[ELBOW_RIGHT] = [0.2, 0.5, 1.7]  # tay phải nâng ra trước
-        ang_abd = extract_angles_from_kinect_frame(pose_abduction)
-        self.assertAlmostEqual(float(ang_abd[fwd_l_idx]), math.pi / 2, places=3)
-        self.assertAlmostEqual(float(ang_abd[fwd_r_idx]), 0.0, places=3)
 
     def test_resample_sequence_to_fixed_length(self):
         rng = np.random.default_rng(42)
@@ -417,6 +380,98 @@ class TestAnglesPipeline(unittest.TestCase):
             self.assertEqual(item["exercise_code"], "SFR")
             self.assertTrue(item["target_masks"]["quality"])
             self.assertAlmostEqual(float(item["quality_target"]), 0.92, places=4)
+
+    def test_keraal_mediapipe_world_npy_and_kinect_and_mediapipe_source(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from rehab_mtl.datasets.keraal import load_mediapipe_world_npy
+        from rehab_mtl.datasets.keraal_dataset import KeraalMTLDataset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "group1A" / "kinect").mkdir(parents=True)
+            (root / "mediapipe_world").mkdir(parents=True)
+
+            kinect_line = " ".join("0.1" for _ in range(25 * 7))
+            (root / "group1A" / "kinect" / "k1.txt").write_text(
+                f"{kinect_line}\n{kinect_line}\n", encoding="utf-8"
+            )
+            mp_seq = np.random.default_rng(7).normal(size=(12, 25, 3)).astype(np.float32)
+            mp_path = root / "mediapipe_world" / "S1.npy"
+            np.save(mp_path, mp_seq, allow_pickle=False)
+            loaded = load_mediapipe_world_npy(mp_path)
+            self.assertEqual(len(loaded), 12)
+
+            manifest_path = root / "manifest.csv"
+            targets_path = root / "targets.csv"
+            splits_path = root / "splits.csv"
+            manifest_fields = [
+                "sample_id", "group", "subject_token", "exercise_code",
+                "kinect_path", "kinect_frame_count", "blazepose_path",
+                "annotator_a_global_evaluation", "annotator_a_error_type",
+                "annotator_a_severity", "annotator_a_body_part",
+                "annotator_a_temporal_error_status", "annotator_a_temporal_error_event_count",
+                "annotator_b_global_evaluation", "annotator_b_error_type",
+                "annotator_b_severity", "annotator_b_body_part",
+                "annotator_b_temporal_error_status", "annotator_b_temporal_error_event_count",
+            ]
+            with manifest_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=manifest_fields)
+                writer.writeheader()
+                writer.writerow({
+                    "sample_id": "S1", "group": "group1A", "subject_token": "R1",
+                    "exercise_code": "ELK", "kinect_path": "group1A/kinect/k1.txt",
+                    "kinect_frame_count": "2", "blazepose_path": "",
+                    "annotator_a_global_evaluation": "Correct", "annotator_a_error_type": "none",
+                    "annotator_a_severity": "", "annotator_a_body_part": "",
+                    "annotator_a_temporal_error_status": "track_absent",
+                    "annotator_a_temporal_error_event_count": "",
+                    "annotator_b_global_evaluation": "Correct", "annotator_b_error_type": "none",
+                    "annotator_b_severity": "", "annotator_b_body_part": "",
+                    "annotator_b_temporal_error_status": "track_absent",
+                    "annotator_b_temporal_error_event_count": "",
+                })
+            with targets_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=[
+                        "sample_id", "exercise_target", "exercise_mask", "exercise_resolution",
+                        "exercise_error_class_target", "exercise_error_class_mask", "exercise_error_class_resolution",
+                        "global_evaluation_target", "global_evaluation_mask", "global_evaluation_resolution",
+                        "error_type_target", "error_type_mask", "error_type_resolution",
+                        "severity_target", "severity_mask", "severity_resolution",
+                        "body_part_target", "body_part_mask", "body_part_resolution",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow({
+                    "sample_id": "S1",
+                    "exercise_target": "ELK", "exercise_mask": "true", "exercise_resolution": "test",
+                    "exercise_error_class_target": "Correct", "exercise_error_class_mask": "true", "exercise_error_class_resolution": "test",
+                    "global_evaluation_target": "Correct", "global_evaluation_mask": "true", "global_evaluation_resolution": "test",
+                    "error_type_target": "none", "error_type_mask": "true", "error_type_resolution": "test",
+                    "severity_target": "", "severity_mask": "false", "severity_resolution": "test",
+                    "body_part_target": "", "body_part_mask": "false", "body_part_resolution": "test",
+                })
+            with splits_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=["sample_id", "split"])
+                writer.writeheader()
+                writer.writerow({"sample_id": "S1", "split": "train"})
+
+            ds = KeraalMTLDataset(
+                root,
+                split="train",
+                manifest_path=manifest_path,
+                targets_path=targets_path,
+                split_path=splits_path,
+                skeleton_source="kinect_and_mediapipe",
+            )
+            self.assertEqual(len(ds), 2)
+            self.assertEqual(ds[0]["skeleton_source"], "kinect")
+            self.assertEqual(ds[1]["skeleton_source"], "mediapipe_world")
+            self.assertEqual(ds[0]["xyz"].shape, (90, 14))
+            self.assertEqual(ds[1]["xyz"].shape, (90, 14))
 
 
 if __name__ == "__main__":

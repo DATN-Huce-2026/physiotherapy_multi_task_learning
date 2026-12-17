@@ -13,8 +13,11 @@ import csv
 import io
 import os
 import sys
+import urllib.request
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("GLOG_minloglevel", "2")
@@ -29,6 +32,23 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from rehab_mtl.inference.mediapipe_to_kinect import DEFAULT_CAMERA_PITCH_DEG  # noqa: E402
 from rehab_mtl.inference.recorder import SkeletonRecorder  # noqa: E402
+
+POSE_LANDMARKER_FULL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_full/float16/latest/pose_landmarker_full.task"
+)
+DEFAULT_TASK_MODEL_PATH = Path("/tmp/pose_landmarker_full.task") if sys.platform != "win32" else (
+    PROJECT_ROOT / "artifacts" / "pose_landmarker_full.task"
+)
+
+
+def _ensure_pose_task_model(model_path: Path = DEFAULT_TASK_MODEL_PATH) -> Path:
+    if model_path.is_file() and model_path.stat().st_size > 100_000:
+        return model_path
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"--> Downloading MediaPipe PoseLandmarker model to: {model_path}")
+    urllib.request.urlretrieve(POSE_LANDMARKER_FULL_URL, str(model_path))
+    return model_path
 
 if sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper):
     try:
@@ -68,6 +88,7 @@ def extract_single_video(
     *,
     min_visibility: float,
     camera_pitch: float,
+    task_model_path: Path | None = None,
 ) -> np.ndarray:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -79,16 +100,47 @@ def extract_single_video(
 
     frame_idx = 0
     try:
-        with mp.solutions.pose.Pose(model_complexity=1) as pose:
-            while True:
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
-                timestamp = frame_idx / video_fps
-                frame_idx += 1
-                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                results = pose.process(rgb)
-                recorder.add(timestamp, results)
+        if hasattr(mp, "solutions"):
+            with mp.solutions.pose.Pose(model_complexity=1) as pose:
+                while True:
+                    ok, frame_bgr = cap.read()
+                    if not ok:
+                        break
+                    timestamp = frame_idx / video_fps
+                    frame_idx += 1
+                    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    results = pose.process(rgb)
+                    recorder.add(timestamp, results)
+        else:
+            from mediapipe.tasks import python as mp_tasks
+            from mediapipe.tasks.python import vision as mp_vision
+
+            resolved_task = _ensure_pose_task_model(task_model_path or DEFAULT_TASK_MODEL_PATH)
+            options = mp_vision.PoseLandmarkerOptions(
+                base_options=mp_tasks.BaseOptions(model_asset_path=str(resolved_task)),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_poses=1,
+            )
+            prev_ts_ms = -1
+            with mp_vision.PoseLandmarker.create_from_options(options) as landmarker:
+                while True:
+                    ok, frame_bgr = cap.read()
+                    if not ok:
+                        break
+                    timestamp = frame_idx / video_fps
+                    ts_ms = max(prev_ts_ms + 1, int(round(timestamp * 1000.0)))
+                    prev_ts_ms = ts_ms
+                    frame_idx += 1
+                    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    res: Any = landmarker.detect_for_video(mp_image, ts_ms)
+                    world_list = getattr(res, "pose_world_landmarks", None) or []
+                    wrapped = (
+                        SimpleNamespace(pose_world_landmarks=SimpleNamespace(landmark=world_list[0]))
+                        if world_list
+                        else None
+                    )
+                    recorder.add(timestamp, wrapped)
     finally:
         cap.release()
 

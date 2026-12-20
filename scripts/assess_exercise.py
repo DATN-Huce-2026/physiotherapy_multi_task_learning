@@ -31,11 +31,16 @@ from rehab_mtl.inference.assessment import (  # noqa: E402
     DEFAULT_PASS_SCORE,
     LEGACY_8_EXERCISE_LABELS,
     TASK_LABELS,
+    apply_motionless_guard,
     assess,
     load_descriptions,
 )
-from rehab_mtl.features.angles import NUM_ANGLES, transform_kinect_sequence_to_angles  # noqa: E402
-from rehab_mtl.inference.attempt_detector import AutoAttemptDetector  # noqa: E402
+from rehab_mtl.features.angles import transform_kinect_sequence_to_angles  # noqa: E402
+from rehab_mtl.inference.attempt_detector import (  # noqa: E402
+    MIN_MOTION_AMPLITUDE,
+    AutoAttemptDetector,
+    motion_amplitude,
+)
 from rehab_mtl.inference.mediapipe_to_kinect import (  # noqa: E402
     DEFAULT_CAMERA_PITCH_DEG,
     KERAAL_FPS,
@@ -54,11 +59,13 @@ WINDOW_NAME = "Physical Therapy Assessment"
 COUNTDOWN_SECONDS = 3.0
 MIN_CLIP_SECONDS = 3.0
 MIN_VISIBLE_RATIO = 0.7
-MAX_INTERPOLATION_GAP_SECONDS = 0.5
+# Webcam hay mất khớp cổ tay/khuỷu khi tay đi ngang thân (RTK); 1 giây nội suy
+# tuyến tính vẫn giữ được hình dạng động tác mà cứu được nhiều lần tập hơn 0.5 giây.
+MAX_INTERPOLATION_GAP_SECONDS = 1.0
 
 
 def _default_model_path() -> Path:
-    for name in ("Model v20", "Model v19", "Model v18", "Model v17", "Model v16", "Model v15"):
+    for name in ("Model v21", "Model v20", "Model v19", "Model v18", "Model v17", "Model v16", "Model v15"):
         candidate = PROJECT_ROOT / "artifacts" / name / "best_model.pt"
         if candidate.is_file():
             return candidate
@@ -119,8 +126,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quality-weight",
         type=float,
-        default=0.3,
-        help="Tỉ trọng head quality KiMoRe trong điểm cuối (mặc định: 0.3)",
+        default=0.0,
+        help=(
+            "Tỉ trọng head quality KiMoRe trong điểm cuối (mặc định: 0 - head quality "
+            "chưa phân biệt được đúng/sai trên video webcam)"
+        ),
+    )
+    parser.add_argument(
+        "--max-gap-seconds",
+        type=float,
+        default=MAX_INTERPOLATION_GAP_SECONDS,
+        help="Khoảng mất khớp dài nhất được nội suy trong một lần tập (giây)",
+    )
+    parser.add_argument(
+        "--min-motion",
+        type=float,
+        default=MIN_MOTION_AMPLITUDE,
+        help=(
+            "Biên độ cử động tối thiểu (chiều dài thân); thấp hơn thì phán SAI - "
+            "Không có chuyển động. Đặt 0 để tắt"
+        ),
     )
     parser.add_argument(
         "--scoring-mode",
@@ -157,12 +182,14 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
             "hãy để camera thấy toàn thân và ghi lại"
         )
         return attempt
+    amplitude = motion_amplitude(np.stack(recorder.frames)) if total else 0.0
+    attempt["motion_amplitude"] = round(amplitude, 3)
     try:
-        if model.input_dim in (NUM_ANGLES, 14, 13, 12):
+        if model.input_dim != 75:
             # Cùng thứ tự với Dataset lúc train: XYZ -> góc -> 90 frame.
             # Chỉ nội suy XYZ để lấp frame mất, không lấy mẫu lại ở 10/30 FPS.
             xyz = recorder.sequence_for_angles(
-                max_gap_seconds=MAX_INTERPOLATION_GAP_SECONDS
+                max_gap_seconds=getattr(args, "max_gap_seconds", MAX_INTERPOLATION_GAP_SECONDS)
             )
             xyz = xyz - xyz[0, 0].copy()
             features = transform_kinect_sequence_to_angles(xyz, target_length=90)[:, :model.input_dim]
@@ -173,7 +200,7 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
                 features,
                 expected_exercise=args.exercise,
             )
-        elif model.input_dim == 75:
+        else:
             # Giữ cách dự đoán của checkpoint tọa độ cũ.
             keraal_sequence = recorder.sequence(KERAAL_FPS)
             kimore_sequence = recorder.sequence(KIMORE_FPS)
@@ -183,8 +210,6 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
                 kimore_sequence,
                 expected_exercise=args.exercise,
             )
-        else:
-            raise ValueError(f"Checkpoint có input_dim={model.input_dim}, cần {NUM_ANGLES}, 12, 13, 14 hoặc 75")
     except ValueError as error:
         attempt["skipped"] = str(error)
         return attempt
@@ -205,7 +230,9 @@ def evaluate_attempt(recorder, model, args, descriptions) -> dict[str, Any]:
         scoring_mode=args.scoring_mode,
         descriptions=descriptions,
     )
-    attempt["assessment"] = result
+    attempt["assessment"] = apply_motionless_guard(
+        result, amplitude, getattr(args, "min_motion", MIN_MOTION_AMPLITUDE)
+    )
     return attempt
 
 

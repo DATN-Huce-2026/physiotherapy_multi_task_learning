@@ -105,6 +105,48 @@ def load_descriptions(path: str | Path | None = None) -> dict[str, Any]:
         return json.load(file)
 
 
+MOTIONLESS_SCORE = 5.0
+
+
+def apply_motionless_guard(
+    result: dict[str, Any], amplitude: float, min_amplitude: float
+) -> dict[str, Any]:
+    """Phán SAI/Motionless khi cả lần tập gần như không cử động.
+
+    Model được train trên các lần tập có chuyển động nên đứng yên vẫn có thể bị
+    chấm ĐÚNG với điểm cao. ``amplitude`` là ``motion_amplitude`` của lần tập
+    (đơn vị: chiều dài thân); dưới ``min_amplitude`` thì bỏ qua dự đoán của model.
+    """
+    if amplitude >= min_amplitude:
+        return result
+    guarded = dict(result)
+    message = (
+        f"{GLOBAL_EVALUATION_VI['Motionless']}: biên độ cử động {amplitude:.2f} "
+        f"chiều dài thân (< {min_amplitude:.2f})"
+    )
+    guarded.update(
+        verdict="SAI",
+        passed=False,
+        score=MOTIONLESS_SCORE,
+        grade=grade_of(MOTIONLESS_SCORE),
+        correctness=0.0,
+        error={
+            "reason": "Motionless",
+            "error_type": None,
+            "error_type_confidence": 1.0,
+            "description": GLOBAL_EVALUATION_VI["Motionless"],
+            "body_part": None,
+            "body_part_confidence": None,
+            "severity": "LargeError",
+            "severity_confidence": 1.0,
+            "message": message,
+        },
+        warnings=[*result.get("warnings", []), message],
+        motion_amplitude=round(float(amplitude), 3),
+    )
+    return guarded
+
+
 def _top(task: str, probabilities: np.ndarray, labels: tuple[str, ...] | None = None) -> tuple[str, float]:
     active_labels = labels or TASK_LABELS[task]
     index = int(np.argmax(probabilities))

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from rehab_mtl.checkpoint import FeatureSetMismatchError, feature_metadata, save_checkpoint
 from rehab_mtl.datasets.label_maps import LEGACY_8_EXERCISE_TO_ID, TASK_MAPPINGS
 from rehab_mtl.features.angles import NUM_ANGLES
 from rehab_mtl.inference.predictor import load_model, predict
@@ -40,7 +41,7 @@ class TestPredictor(unittest.TestCase):
 class TestExerciseConditionedPredictor(unittest.TestCase):
     @unittest.skipUnless(MODEL_V12.is_file(), "cần artifacts/Model v12/best_model.pt")
     def test_load_legacy_model_v12_backward_compatible(self):
-        model = load_model(MODEL_V12)
+        model = load_model(MODEL_V12, allow_feature_mismatch=True)
         self.assertFalse(model.exercise_conditioned)
         seq = np.random.default_rng(1).uniform(0.1, 2.0, size=(90, 12)).astype(np.float32)
         probs, quality = predict(model, seq, expected_exercise="ELK")
@@ -57,7 +58,7 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             ckpt_path = Path(tmpdir) / "best_model.pt"
-            torch.save(raw_model.state_dict(), ckpt_path)
+            save_checkpoint(raw_model, ckpt_path, feature_metadata(NUM_ANGLES))
             model = load_model(ckpt_path)
 
         self.assertTrue(model.exercise_conditioned)
@@ -81,6 +82,26 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
         )
         self.assertIsNotNone(q_elk)
         self.assertIsNotNone(q_sfe)
+
+    def test_checkpoint_without_feature_metadata_is_refused(self):
+        raw_model = KeraalSharedBackbone(input_dim=NUM_ANGLES, exercise_conditioned=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "best_model.pt"
+            torch.save(raw_model.state_dict(), ckpt_path)
+            with self.assertRaises(FeatureSetMismatchError):
+                load_model(ckpt_path)
+            model = load_model(ckpt_path, allow_feature_mismatch=True)
+        self.assertEqual(model.input_dim, NUM_ANGLES)
+
+    def test_checkpoint_with_other_feature_names_is_refused(self):
+        raw_model = KeraalSharedBackbone(input_dim=NUM_ANGLES, exercise_conditioned=True)
+        metadata = feature_metadata(NUM_ANGLES)
+        metadata["feature_names"] = list(reversed(metadata["feature_names"]))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "best_model.pt"
+            save_checkpoint(raw_model, ckpt_path, metadata)
+            with self.assertRaises(FeatureSetMismatchError):
+                load_model(ckpt_path)
 
     def test_conditioned_fit_and_evaluate_with_condition_dropout(self):
         torch.manual_seed(11)
@@ -131,7 +152,7 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
 
     @unittest.skipUnless(MODEL_V14.is_file(), "cần artifacts/Model v14/best_model.pt")
     def test_load_model_v14_backward_compatible(self):
-        model = load_model(MODEL_V14)
+        model = load_model(MODEL_V14, allow_feature_mismatch=True)
         self.assertTrue(model.exercise_conditioned)
         self.assertFalse(model.use_error_branch)
         seq = np.random.default_rng(5).uniform(0.1, 2.0, size=(90, 12)).astype(np.float32)
@@ -141,7 +162,7 @@ class TestExerciseConditionedPredictor(unittest.TestCase):
 
     @unittest.skipUnless(MODEL_V12.is_file(), "cần artifacts/Model v12/best_model.pt")
     def test_frozen_backbone_preserves_model_v12_exercise_predictions_exactly(self):
-        v12 = load_model(MODEL_V12)
+        v12 = load_model(MODEL_V12, allow_feature_mismatch=True)
         torch.manual_seed(99)
         legacy_mappings = {**TASK_MAPPINGS, "exercise": LEGACY_8_EXERCISE_TO_ID}
         v15 = KeraalSharedBackbone(

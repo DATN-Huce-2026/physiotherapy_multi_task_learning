@@ -29,7 +29,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from rehab_mtl.datasets.intelli_rehab import load_intelli_rehab_xyz  # noqa: E402
 from rehab_mtl.datasets.keraal import offset_to_initial_spine_base  # noqa: E402
 from rehab_mtl.datasets.label_maps import IRDS_GESTURE_TO_EXERCISE  # noqa: E402
-from rehab_mtl.features.angles import transform_kinect_sequence_to_angles  # noqa: E402
+from rehab_mtl.features.angles import ANGLE_INDEX, transform_kinect_sequence_to_angles  # noqa: E402
 
 DEFAULT_INTELLI_REHAB_ROOT = Path(r"D:\DATN\IntelliRehabDS")
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "IntelliRehabDS"
@@ -151,8 +151,23 @@ def scan_intelli_rehab_dataset(
     return samples
 
 
+L_ELBOW = ANGLE_INDEX["left_elbow"]
+R_ELBOW = ANGLE_INDEX["right_elbow"]
+L_ARM = ANGLE_INDEX["left_arm_elevation"]
+R_ARM = ANGLE_INDEX["right_arm_elevation"]
+LEAN = ANGLE_INDEX["trunk_sagittal_lean"]
+TRUNK = ANGLE_INDEX["trunk_tilt"]
+# Ngưỡng theo tỉ lệ biên độ nâng tay của người khỏe tập đúng (thay các ngưỡng tuyệt đối 26/28/114 độ
+# trước đây, vốn được chỉnh trên góc vai SpineShoulder-Shoulder-Elbow không đo được nâng tay ra trước).
+STOPPED_EARLY_ROM_FRACTION = 0.45
+LOW_PEAK_FRACTION = 0.80
+
+
 def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
-    """Apply specialized SFE biomechanical pseudo-labeling on 12 Joint Angles.
+    """Apply specialized SFE biomechanical pseudo-labeling on the joint-angle features.
+
+    Arm movement is measured with ``left/right_arm_elevation`` (upper arm vs trunk) and back
+    arching with ``trunk_sagittal_lean``; indices come from ``ANGLE_INDEX``.
 
     1. Computes the reference baseline (mean & std of ROM, peak, and min angles) exclusively
        from Healthy `Correct` (`group == 'Healthy'` and `correct_label == '1'`) repetitions
@@ -164,8 +179,9 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
     3. For `Incorrect` (`correct_label != '1'`) samples of `SFE` (Bilateral Shoulder Forward Elevation):
        - Separates 3 clinically distinct failure modes:
          * `Error1` (`BothArms`): Insufficient bilateral shoulder elevation / truncated ROM
-           (`corr == '3'`, mean shoulder ROM < 26 deg, or low peak elevation without trunk/asymmetry override).
-         * `Error2` (`Spine`): Spine arching (`spine_flexion` drop) or excessive trunk lean/tilt
+           (`corr == '3'`, mean arm-elevation ROM < 45% of the healthy reference, or peak elevation
+           < 80% of the healthy reference without trunk/asymmetry override).
+         * `Error2` (`Spine`): Back arching (`trunk_sagittal_lean` drop) or excessive trunk lean/tilt
            compensation (`trunk_tilt` peak >= 16.5 deg or excursion >= 10.0 deg).
          * `Error3` (`BothArms`): Asymmetric left-right arm elevation (`|peak_L - peak_R|` or
            `|rom_L - rom_R| >= 18 deg`) or failure to extend elbows straight during overhead lift
@@ -226,10 +242,10 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
         if corr == "1":
             sh_z = max(
                 0.0,
-                float((b["rom_mean"][2] - rom[2]) / b["rom_std"][2]),
-                float((b["rom_mean"][3] - rom[3]) / b["rom_std"][3]),
+                float((b["rom_mean"][L_ARM] - rom[L_ARM]) / b["rom_std"][L_ARM]),
+                float((b["rom_mean"][R_ARM] - rom[R_ARM]) / b["rom_std"][R_ARM]),
             )
-            trunk_z = max(0.0, float((rom[11] - b["rom_mean"][11]) / b["rom_std"][11]))
+            trunk_z = max(0.0, float((rom[TRUNK] - b["rom_mean"][TRUNK]) / b["rom_std"][TRUNK]))
             dev = 0.7 * sh_z + 0.3 * trunk_z
             quality = float(np.clip(0.95 - 0.05 * dev, 0.80, 0.98))
 
@@ -260,49 +276,57 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
             continue
 
         # Specialized biomechanical error diagnosis for SFE (Bilateral Shoulder Forward Elevation)
-        mean_sh_rom = 0.5 * float(rom[2] + rom[3])
-        max_sh_peak = float(max(peak[2], peak[3]))
-        peak_asym = float(abs(peak[2] - peak[3]))
-        rom_asym = float(abs(rom[2] - rom[3]))
+        mean_arm_rom = 0.5 * float(rom[L_ARM] + rom[R_ARM])
+        max_arm_peak = float(max(peak[L_ARM], peak[R_ARM]))
+        peak_asym = float(abs(peak[L_ARM] - peak[R_ARM]))
+        rom_asym = float(abs(rom[L_ARM] - rom[R_ARM]))
+        healthy_arm_rom = 0.5 * float(b["rom_mean"][L_ARM] + b["rom_mean"][R_ARM])
+        healthy_arm_peak = 0.5 * float(b["peak_mean"][L_ARM] + b["peak_mean"][R_ARM])
+        stopped_early_rom = STOPPED_EARLY_ROM_FRACTION * healthy_arm_rom
+        arms_raised = mean_arm_rom >= stopped_early_rom
 
         # 1. Error1: Bilateral / primary shoulder elevation ROM deficit
         z_rom_mean = 0.5 * float(
-            (b["rom_mean"][2] - rom[2]) / b["rom_std"][2]
-            + (b["rom_mean"][3] - rom[3]) / b["rom_std"][3]
+            (b["rom_mean"][L_ARM] - rom[L_ARM]) / b["rom_std"][L_ARM]
+            + (b["rom_mean"][R_ARM] - rom[R_ARM]) / b["rom_std"][R_ARM]
         )
-        z_peak_deficit = float(
-            max(
-                (b["peak_mean"][2] - peak[2]) / b["peak_std"][2],
-                (b["peak_mean"][3] - peak[3]) / b["peak_std"][3],
-            )
+        # Trung bình 2 tay: Error1 là cả hai tay thiếu biên độ; một tay thấp hơn tay kia là Error3.
+        z_peak_deficit = 0.5 * float(
+            (b["peak_mean"][L_ARM] - peak[L_ARM]) / b["peak_std"][L_ARM]
+            + (b["peak_mean"][R_ARM] - peak[R_ARM]) / b["peak_std"][R_ARM]
         )
         z_err1 = max(z_rom_mean * 1.25, z_peak_deficit)
-        if corr == "3" or mean_sh_rom < 26.0:
+        if corr == "3" or not arms_raised:
             # Repetition stopped early before overhead phase (elbow bend at waist is secondary)
-            z_err1 = max(z_err1, 2.40 + (26.0 - min(mean_sh_rom, 26.0)) / 10.0)
-        elif max_sh_peak < 114.0 and peak_asym < 15.0 and rom[11] < 9.5:
+            shortfall = (stopped_early_rom - min(mean_arm_rom, stopped_early_rom)) / max(stopped_early_rom, 1.0)
+            z_err1 = max(z_err1, 2.40 + 2.6 * shortfall)
+        elif (
+            max_arm_peak < LOW_PEAK_FRACTION * healthy_arm_peak
+            and peak_asym < 15.0
+            and rom[TRUNK] < 9.5
+        ):
             z_err1 = max(z_err1, 1.80)
 
-        # 2. Error2: Spine arching or trunk tilt postural compensation
+        # 2. Error2: Back arching (trunk leaning backward) or trunk tilt postural compensation
         z_trunk = float(
             max(
-                (rom[11] - b["rom_mean"][11]) / b["rom_std"][11],
-                (peak[11] - b["peak_mean"][11]) / b["peak_std"][11],
-                (b["min_mean"][10] - min_deg[10]) / b["min_std"][10],
+                (rom[TRUNK] - b["rom_mean"][TRUNK]) / b["rom_std"][TRUNK],
+                (peak[TRUNK] - b["peak_mean"][TRUNK]) / b["peak_std"][TRUNK],
+                (b["min_mean"][LEAN] - min_deg[LEAN]) / b["min_std"][LEAN],
             )
         )
 
         # 3. Error3: Asymmetric arm elevation or bent elbows during overhead elevation
         asym_score = max(peak_asym / 12.0, rom_asym / 13.0)
-        if mean_sh_rom >= 26.0:
-            min_el_peak = float(min(peak[0], peak[1]))
+        if arms_raised:
+            min_el_peak = float(min(peak[L_ELBOW], peak[R_ELBOW]))
             elbow_deficit_score = max(0.0, (152.0 - min_el_peak) / 14.0)
         else:
             elbow_deficit_score = 0.0
         z_err3 = float(max(asym_score, elbow_deficit_score))
 
         # Prevent mild wheelchair resting tilt from masking clear severe elbow flexion (>= 45 deg bend)
-        if mean_sh_rom >= 28.0 and float(max(peak[0], peak[1])) < 118.0:
+        if arms_raised and float(max(peak[L_ELBOW], peak[R_ELBOW])) < 118.0:
             z_err3 = max(z_err3, z_trunk + 0.35)
 
         error_scores = {
@@ -313,7 +337,7 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
         error_type = max(error_scores, key=lambda k: error_scores[k])
         z_max = float(max(error_scores[error_type], 0.5))
 
-        if error_type == "Error1" and (mean_sh_rom < 26.0 or z_err1 > 1.85 or corr == "3"):
+        if error_type == "Error1" and (not arms_raised or z_err1 > 1.85 or corr == "3"):
             global_eval = "Incomplete"
         else:
             global_eval = "Incorrect"
@@ -550,7 +574,7 @@ def main() -> int:
     if invalid_samples:
         print(f"    - Invalid/skipped clips: {len(invalid_samples)}")
 
-    print("--> Applying Method 2 (Rule-based Biomechanical Pseudo-labeling on 12 Joint Angles)...")
+    print("--> Applying Method 2 (Rule-based Biomechanical Pseudo-labeling on joint angles incl. arm elevation)...")
     apply_method2_biomechanical_targets(samples)
 
     subject_split_map = split_subjects_stratified(

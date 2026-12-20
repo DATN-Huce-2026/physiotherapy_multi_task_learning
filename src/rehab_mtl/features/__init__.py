@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from rehab_mtl.features.angles import (
+    ANGLE_INDEX,
     ANGLE_NAMES,
+    FEATURE_SET,
     NUM_ANGLES,
     calculate_angle_3d,
     extract_angles_from_kinect_frame,
@@ -12,7 +14,9 @@ from rehab_mtl.features.angles import (
 )
 
 __all__ = [
+    "ANGLE_INDEX",
     "ANGLE_NAMES",
+    "FEATURE_SET",
     "NUM_ANGLES",
     "calculate_angle_3d",
     "extract_angles_from_kinect_frame",

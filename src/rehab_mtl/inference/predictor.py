@@ -7,25 +7,36 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from rehab_mtl.checkpoint import XYZ_INPUT_DIM, check_feature_compatibility, load_checkpoint
 from rehab_mtl.datasets.label_maps import LEGACY_8_EXERCISE_TO_ID, TASK_MAPPINGS
-from rehab_mtl.features.angles import NUM_ANGLES, transform_kinect_sequence_to_angles  # [BỔ SUNG MỚI]
+from rehab_mtl.features.angles import (
+    NUM_ANGLES,
+    resample_sequence_to_fixed_length,
+    transform_kinect_sequence_to_angles,
+)
 from rehab_mtl.models.shared_backbone import KeraalSharedBackbone
 
 
-def load_model(path: str | Path, *, pooling: str = "mean") -> KeraalSharedBackbone:
-    """Load model checkpoint và tự động nhận diện input_dim cũng như số lớp mỗi head."""
-    raw_ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
-    state = (
-        raw_ckpt["model_state_dict"]
-        if isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
-        else raw_ckpt
-    )
+def load_model(
+    path: str | Path,
+    *,
+    pooling: str = "mean",
+    allow_feature_mismatch: bool = False,
+) -> KeraalSharedBackbone:
+    """Load model checkpoint và tự động nhận diện input_dim cũng như số lớp mỗi head.
+
+    Từ chối checkpoint không ghi bộ góc hoặc ghi bộ góc khác code hiện tại
+    (``FeatureSetMismatchError``), trừ khi ``allow_feature_mismatch=True``.
+    """
+    state, metadata = load_checkpoint(path)
     # [BỔ SUNG]: Tự động phát hiện kích thước lớp đầu vào, chế độ Exercise-Conditioned và số lớp mỗi head
     in_features = (
         state.get("frame_encoder.0.weight", torch.empty(0, NUM_ANGLES)).shape[1]
         if "frame_encoder.0.weight" in state
         else NUM_ANGLES
     )
+    if not allow_feature_mismatch:
+        check_feature_compatibility(metadata, int(in_features), source=str(path))
     is_conditioned = "exercise_embedding.weight" in state
     use_error_branch = "error_frame_encoder.0.weight" in state
     error_hidden_size = (
@@ -66,6 +77,7 @@ def load_model(path: str | Path, *, pooling: str = "mean") -> KeraalSharedBackbo
     )
     model.load_state_dict(state)
     model.eval()
+    model.checkpoint_metadata = metadata or {}
     return model
 
 
@@ -76,16 +88,17 @@ def _prepare_inputs(
     """Chuẩn bị (tensor_in, lengths) khớp với input_dim của checkpoint."""
     seq = np.asarray(sequence, dtype=np.float32)
 
-    # Nếu mô hình học trên góc khớp (15 góc mới hoặc 12/14 góc các bản cũ)
-    if model.input_dim in (NUM_ANGLES, 12, 14, 15):
+    # Mô hình học trên góc khớp (mọi input_dim khác 75 tọa độ XYZ)
+    if model.input_dim != XYZ_INPUT_DIM:
         if seq.ndim == 3 and seq.shape[1] == 25 and model.input_dim <= NUM_ANGLES:
             # Chuỗi [T, 25, 3] -> Chuyển thành góc và nội suy về 90 frames
             features = transform_kinect_sequence_to_angles(seq, target_length=90)[:, :model.input_dim]
         elif seq.ndim == 2 and seq.shape[1] == model.input_dim:
+            # Chuỗi góc đã tính sẵn: chỉ nội suy thời gian, không tính lại góc
             features = (
                 seq
                 if len(seq) == 90
-                else transform_kinect_sequence_to_angles(seq, target_length=90)[:, :model.input_dim]
+                else resample_sequence_to_fixed_length(seq, target_length=90)
             )
         elif seq.ndim == 2 and seq.shape[1] >= model.input_dim:
             features = seq[:, :model.input_dim]

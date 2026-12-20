@@ -11,6 +11,9 @@ from collections import deque
 import numpy as np
 
 MOTION_JOINTS = (4, 5, 6, 8, 9, 10, 20)  # shoulders, elbows, wrists, upper spine
+# Real attempts in the webcam test set reach >= 0.9 torso lengths; standing still
+# stays under ~0.3 (MediaPipe jitter). Below this an attempt is judged Motionless.
+MIN_MOTION_AMPLITUDE = 0.40
 
 
 def motion_signature(frame: np.ndarray) -> np.ndarray:
@@ -26,6 +29,22 @@ def pose_distance(current: np.ndarray, baseline: np.ndarray) -> float:
     """Mean displacement of the two most changed upper-body joints."""
     distances = np.linalg.norm(current - baseline, axis=1)
     return float(np.mean(np.sort(distances)[-2:]))
+
+
+def motion_amplitude(frames: np.ndarray, *, reference_frames: int = 5) -> float:
+    """Largest ``pose_distance`` from the starting pose over an attempt, in torso lengths.
+
+    ``frames`` is ``[T, 25, 3]``; frames with missing joints are ignored. The start
+    pose is the median signature of the first ``reference_frames`` complete frames.
+    Returns 0.0 when fewer than two complete frames exist.
+    """
+    xyz = np.asarray(frames, dtype=np.float32)
+    complete = xyz[np.isfinite(xyz).all(axis=(1, 2))]
+    if len(complete) < 2:
+        return 0.0
+    signatures = np.stack([motion_signature(frame) for frame in complete])
+    baseline = np.median(signatures[:reference_frames], axis=0)
+    return max(pose_distance(signature, baseline) for signature in signatures)
 
 
 class AutoAttemptDetector:

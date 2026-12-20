@@ -17,6 +17,12 @@ from torch.utils.data import ConcatDataset, DataLoader, WeightedRandomSampler
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from rehab_mtl.checkpoint import (  # noqa: E402
+    FeatureSetMismatchError,
+    check_feature_compatibility,
+    feature_metadata,
+    load_checkpoint,
+)
 from rehab_mtl.datasets.intelli_rehab_dataset import IntelliRehabMTLDataset  # noqa: E402
 from rehab_mtl.datasets.keraal_dataset import KeraalMTLDataset, collate_keraal_mtl  # noqa: E402
 from rehab_mtl.datasets.kimore_dataset import KimoreMTLDataset  # noqa: E402
@@ -123,13 +129,18 @@ def compute_per_exercise_class_weights(
     train_datasets: KeraalMTLDataset | list[Any] | tuple[Any, ...],
     *,
     tasks: tuple[str, ...] = ("global_evaluation", "exercise_error_class", "error_type"),
-    min_weight: float = 0.60,
-    max_weight: float = 2.20,
+    min_weight: float = 0.25,
+    max_weight: float = 6.0,
+    power: float = 0.75,
 ) -> dict[str, torch.Tensor]:
     """Tính ma trận trọng số loss [num_exercises, num_classes] cân bằng Đúng/Sai riêng cho từng bài tập.
 
     Giúp các nhánh lỗi có điều kiện không bị thiên lệch theo tỉ lệ nhãn cục bộ của từng bài
-    (ví dụ SAR/SAL có nhiều mẫu Correct, ELK có nhiều mẫu Incorrect) mà không cần thay đổi DataLoader.
+    (ví dụ SFE có 153 mẫu Correct nhưng chỉ 7 mẫu Error1, ELK nhiều mẫu Error2) mà không cần
+    thay đổi DataLoader. Trọng số lớp = (tổng / (số lớp * số mẫu lớp)) ** power, kẹp trong
+    [min_weight, max_weight]: power=1 cân bằng hoàn toàn, power=0 không cân bằng.
+    Mặc định cũ (power=0.45, kẹp [0.60, 2.20]) chỉ tăng Error1 của SFE khoảng 3.7 lần so với Correct
+    trong khi số mẫu chênh 22 lần, nên nhánh lỗi SFE gần như luôn đoán Correct.
     """
     datasets = (
         list(train_datasets)
@@ -170,7 +181,7 @@ def compute_per_exercise_class_weights(
             for c in range(num_classes):
                 cnt = counts.get(c, 0)
                 if cnt > 0:
-                    raw = (total_ex / (max(1, active_c) * cnt)) ** 0.45
+                    raw = (total_ex / (max(1, active_c) * cnt)) ** power
                     row_w[c] = float(min(max(raw, min_weight), max_weight))
                     active_mask[c] = True
             if active_mask.any():
@@ -374,6 +385,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=10,  # [BỔ SUNG MỚI]: Tự động dừng nếu val loss không cải thiện sau 10 epochs
         help="Early stopping patience in epochs (default: 10, set 0 to disable)",
+    )
+    parser.add_argument(
+        "--selection-metric",
+        choices=["error_f1", "loss"],
+        default="error_f1",
+        help=(
+            "Chọn checkpoint tốt nhất và early stopping theo: 'error_f1' = trung bình macro-F1 trên val "
+            "của exercise_error_class, global_evaluation, error_type (mặc định); 'loss' = val loss"
+        ),
+    )
+    parser.add_argument(
+        "--class-weight-power",
+        type=float,
+        default=0.75,
+        help="Mức cân bằng lớp theo từng bài cho các head lỗi: 1 = cân bằng hoàn toàn, 0 = không (mặc định 0.75)",
+    )
+    parser.add_argument(
+        "--class-weight-max",
+        type=float,
+        default=6.0,
+        help="Trọng số lớp tối đa theo từng bài trước khi chuẩn hóa (mặc định 6.0)",
     )
     parser.add_argument(
         "--lr-scheduler",
@@ -785,7 +817,15 @@ def main() -> int:
     if args.use_class_weights:
         class_weights = compute_keraal_class_weights(cls_train_datasets)
         if args.exercise_conditioned:
-            per_exercise_class_weights = compute_per_exercise_class_weights(cls_train_datasets)
+            per_exercise_class_weights = compute_per_exercise_class_weights(
+                cls_train_datasets,
+                power=args.class_weight_power,
+                max_weight=args.class_weight_max,
+            )
+            ex_names = sorted(TASK_MAPPINGS["exercise"], key=TASK_MAPPINGS["exercise"].__getitem__)
+            print("\n--> Per-exercise class weights (exercise_error_class: Correct/Error1/Error2/Error3):")
+            for ex_id, row in enumerate(per_exercise_class_weights["exercise_error_class"].tolist()):
+                print(f"    * {ex_names[ex_id]:4}: " + " / ".join(f"{w:.2f}" for w in row))
 
     # 3. Model & Optimizer
     model = KeraalSharedBackbone(
@@ -798,8 +838,13 @@ def main() -> int:
         error_hidden_size=args.error_hidden_dim,
     ).to(device)
     if args.init_checkpoint is not None:
-        ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
-        state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        state_dict, init_metadata = load_checkpoint(args.init_checkpoint)
+        try:
+            check_feature_compatibility(init_metadata, effective_input_dim, source=str(args.init_checkpoint))
+        except FeatureSetMismatchError as exc:
+            if args.freeze_exercise_backbone:
+                raise SystemExit(f"Lỗi: không thể đóng băng nhánh nhận diện từ checkpoint khác bộ đặc trưng. {exc}")
+            print(f"[WARN] {exc}\n[WARN] Chỉ nạp các tensor cùng shape; lớp đầu vào sẽ học lại từ đầu.")
         current_state = model.state_dict()
         loaded_keys: set[str] = set()
         for k, v in state_dict.items():
@@ -863,6 +908,14 @@ def main() -> int:
     if args.freeze_exercise_backbone:
         fit_task_weights.pop("exercise", None)
 
+    checkpoint_metadata = {
+        **feature_metadata(effective_input_dim, target_length=target_length),
+        "exercise_labels": sorted(TASK_MAPPINGS["exercise"], key=TASK_MAPPINGS["exercise"].__getitem__),
+        "selection_metric": args.selection_metric,
+        "keraal_skeleton_source": args.keraal_skeleton_source,
+        "train_args": {key: str(value) for key, value in vars(args).items()},
+    }
+
     # 4. Fit Model
     print("\n--> Starting Joint Training...\n")
     history = fit(
@@ -881,6 +934,8 @@ def main() -> int:
         condition_dropout=args.condition_dropout if args.exercise_conditioned else 0.0,
         early_stopping_patience=args.early_stopping if args.early_stopping > 0 else None,
         verbose=True,
+        selection_metric=args.selection_metric,
+        checkpoint_metadata=checkpoint_metadata,
     )
 
     history_path = args.output_dir / "training_history.json"
@@ -892,7 +947,8 @@ def main() -> int:
     best_model_path = args.output_dir / "best_model.pt"
     if best_model_path.is_file():
         print(f"\n--> Loading best model checkpoint: {best_model_path}")
-        model.load_state_dict(torch.load(best_model_path, map_location=device, weights_only=True))
+        best_state, _ = load_checkpoint(best_model_path)
+        model.load_state_dict(best_state)
 
     print("\n--> Evaluating on Combined TEST Set...")
     combined_test_results = evaluate(

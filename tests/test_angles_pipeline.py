@@ -55,7 +55,7 @@ class TestAnglesPipeline(unittest.TestCase):
         self.assertTrue(np.all(angles <= math.pi))
 
     def test_trunk_tilt_symmetry_and_torso_twist(self):
-        self.assertEqual(NUM_ANGLES, 14)
+        self.assertEqual(NUM_ANGLES, 17)
         tilt_idx = ANGLE_NAMES.index("trunk_tilt")
         twist_idx = ANGLE_NAMES.index("torso_twist")
         lat_idx = ANGLE_NAMES.index("trunk_lateral_tilt")
@@ -470,8 +470,8 @@ class TestAnglesPipeline(unittest.TestCase):
             self.assertEqual(len(ds), 2)
             self.assertEqual(ds[0]["skeleton_source"], "kinect")
             self.assertEqual(ds[1]["skeleton_source"], "mediapipe_world")
-            self.assertEqual(ds[0]["xyz"].shape, (90, 14))
-            self.assertEqual(ds[1]["xyz"].shape, (90, 14))
+            self.assertEqual(ds[0]["xyz"].shape, (90, NUM_ANGLES))
+            self.assertEqual(ds[1]["xyz"].shape, (90, NUM_ANGLES))
 
 
 if __name__ == "__main__":

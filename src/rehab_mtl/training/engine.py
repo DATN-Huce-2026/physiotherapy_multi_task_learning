@@ -10,7 +10,20 @@ from typing import Any
 import torch
 from torch import nn
 
+from rehab_mtl.checkpoint import save_checkpoint
 from rehab_mtl.training.multitask_loss import masked_multitask_cross_entropy
+
+VALID_SELECTION_METRICS = ("loss", "error_f1")
+# Các head quyết định ĐÚNG/SAI và loại lỗi khi chấm (xem CORRECT_HEADS trong inference.assessment)
+ERROR_SELECTION_TASKS = ("exercise_error_class", "global_evaluation", "error_type")
+
+
+def error_macro_f1(evaluation: Mapping[str, Any]) -> float:
+    """Mean macro-F1 of the error heads in an ``evaluate`` result (0.0 when none are labeled)."""
+    f1 = evaluation.get("task_macro_f1", {})
+    counts = evaluation.get("task_sample_counts", {})
+    values = [float(f1[task]) for task in ERROR_SELECTION_TASKS if task in f1 and counts.get(task, 0) > 0]
+    return sum(values) / len(values) if values else 0.0
 
 
 def _move_batch_to_device(
@@ -267,8 +280,15 @@ def fit(
     condition_dropout: float = 0.2,
     early_stopping_patience: int | None = None,  # [BỔ SUNG MỚI]: Dừng huấn luyện sớm nếu val loss không cải thiện sau N epochs
     verbose: bool = True,
+    selection_metric: str = "loss",
+    checkpoint_metadata: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run the epoch loop and return train/validation metrics for each epoch.
+
+    ``selection_metric`` chooses the best checkpoint and drives early stopping:
+    ``"loss"`` (lowest validation loss) or ``"error_f1"`` (highest mean validation
+    macro-F1 of the error heads, see ``error_macro_f1``). When ``checkpoint_metadata``
+    is given the checkpoint is saved with it (``rehab_mtl.checkpoint.save_checkpoint``).
 
     The caller must move ``model`` to ``device`` before constructing the
     optimizer. Each batch must contain ``xyz``, ``lengths``, ``target_ids``
@@ -283,6 +303,8 @@ def fit(
         raise ValueError("epochs must be at least 1")
     if not 0.0 <= condition_dropout <= 1.0:
         raise ValueError("condition_dropout must be in [0.0, 1.0]")
+    if selection_metric not in VALID_SELECTION_METRICS:
+        raise ValueError(f"selection_metric must be one of {VALID_SELECTION_METRICS}")
 
     selected_device = torch.device(device)
     history: list[dict[str, Any]] = []
@@ -292,6 +314,7 @@ def fit(
         save_dir.mkdir(parents=True, exist_ok=True)
 
     best_val_loss = float("inf")
+    best_selection = float("-inf")
     best_epoch = -1
     epochs_no_improve = 0  # [BỔ SUNG MỚI]: Đếm số epoch liên tiếp không cải thiện val loss
 
@@ -324,14 +347,37 @@ def fit(
         )
 
         val_loss = validation_metrics["loss"]
-        is_best = val_loss < best_val_loss
+        selection_value: float | None = None
+        if selection_metric == "error_f1":
+            val_eval = evaluate(
+                model,
+                validation_batches,
+                selected_device,
+                task_weights=task_weights,
+                class_weights=class_weights,
+                per_exercise_class_weights=per_exercise_class_weights,
+            )
+            selection_value = error_macro_f1(val_eval)
+            validation_metrics["task_macro_f1"] = val_eval.get("task_macro_f1", {})
+            validation_metrics["error_macro_f1"] = selection_value
+            is_best = selection_value > best_selection
+        else:
+            is_best = val_loss < best_val_loss
 
         if is_best:
             best_val_loss = val_loss
+            best_selection = selection_value if selection_value is not None else -val_loss
             best_epoch = epoch_index
             epochs_no_improve = 0  # Reset bộ đếm khi tìm thấy checkpoint tốt hơn
             if save_dir is not None:
-                torch.save(model.state_dict(), save_dir / best_model_filename)
+                if checkpoint_metadata is not None:
+                    save_checkpoint(
+                        model,
+                        save_dir / best_model_filename,
+                        {**checkpoint_metadata, "best_epoch": epoch_index},
+                    )
+                else:
+                    torch.save(model.state_dict(), save_dir / best_model_filename)
         else:
             epochs_no_improve += 1
 
@@ -345,11 +391,13 @@ def fit(
 
         if verbose:
             best_tag = f" -> [BEST SAVED ({best_model_filename})]" if (is_best and save_dir is not None) else ""
+            f1_tag = f" | Val Error F1: {selection_value:.4f}" if selection_value is not None else ""
             print(
                 f"Epoch {epoch_index:3d}/{epochs} | "
                 f"LR: {lr_before_step:.6f} | "
                 f"Train Loss: {train_metrics['loss']:.4f} | "
                 f"Val Loss: {val_loss:.4f}"
+                f"{f1_tag}"
                 f"{best_tag}"
             )
             if lr_after_step < lr_before_step:
@@ -366,21 +414,27 @@ def fit(
                 "is_best": is_best,
                 "best_val_loss": best_val_loss,
                 "best_epoch": best_epoch,
+                "selection_metric": selection_metric,
+                "best_selection_value": best_selection,
             }
         )
 
         # [BỔ SUNG MỚI]: Kích hoạt Early Stopping nếu số epoch không cải thiện vượt ngưỡng
         if early_stopping_patience is not None and epochs_no_improve >= early_stopping_patience:
             if verbose:
+                criterion = "Val Error F1" if selection_metric == "error_f1" else "Val Loss"
                 print(
                     f"\n[EARLY STOPPING]: Dừng huấn luyện sớm tại Epoch {epoch_index} "
-                    f"vì Val Loss không cải thiện sau {early_stopping_patience} epochs liên tiếp "
-                    f"(Best Val Loss: {best_val_loss:.4f} tại Epoch {best_epoch})."
+                    f"vì {criterion} không cải thiện sau {early_stopping_patience} epochs liên tiếp "
+                    f"(Best tại Epoch {best_epoch})."
                 )
             break
 
     if verbose and save_dir is not None and best_epoch != -1:
-        print(f"\n[OK] Best model checkpoint saved at Epoch {best_epoch} with Val Loss: {best_val_loss:.4f} to: {save_dir / best_model_filename}")
+        print(
+            f"\n[OK] Best model checkpoint saved at Epoch {best_epoch} "
+            f"(selection={selection_metric}, Val Loss: {best_val_loss:.4f}) to: {save_dir / best_model_filename}"
+        )
 
     return history
 

@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 # Giảm log rác từ C++ MediaPipe / TensorFlow Lite và cảnh báo protobuf cũ
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("GLOG_minloglevel", "2")
@@ -217,21 +219,74 @@ def make_model_slug(model_path: Path) -> str:
     return slug or "model"
 
 
-def assess_single_video(
+def extract_video_skeleton(
     video_path: Path,
+    *,
+    min_visibility: float,
+    camera_pitch: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Chạy MediaPipe trên cả video; trả (timestamps [T], frames Kinect [T, 25, 3]).
+
+    Frame không đủ khớp được lưu NaN (giống SkeletonRecorder). Trả None nếu không mở
+    được video.
+    """
+    import cv2
+    import mediapipe as mp
+
+    from rehab_mtl.inference.recorder import usable_kinect_frame
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+    orient_meta = int(cap.get(getattr(cv2, "CAP_PROP_ORIENTATION_META", -1)) or 0)
+    orient_auto = bool(cap.get(getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", -1)))
+    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0) else 30.0
+    rotations = {
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+
+    pose = mp.solutions.pose.Pose(model_complexity=1)
+    timestamps: list[float] = []
+    frames: list[np.ndarray] = []
+    missing = np.full((25, 3), np.nan, dtype=np.float32)
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if not orient_auto and orient_meta in rotations:
+                frame = cv2.rotate(frame, rotations[orient_meta])
+            results: Any = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            kinect_frame = usable_kinect_frame(results, min_visibility, camera_pitch)
+            timestamps.append(len(timestamps) / fps)
+            frames.append(missing if kinect_frame is None else kinect_frame)
+    finally:
+        cap.release()
+        pose.close()
+    if not frames:
+        return np.zeros(0, dtype=np.float64), np.zeros((0, 25, 3), dtype=np.float32)
+    return np.asarray(timestamps, dtype=np.float64), np.stack(frames).astype(np.float32)
+
+
+def assess_skeleton_frames(
+    timestamps: np.ndarray,
+    frames: np.ndarray,
     *,
     expected_exercise: str | None,
     model: Any,
     descriptions: dict[str, Any],
     base_args: argparse.Namespace,
 ) -> list[dict[str, Any]]:
-    """Chạy trích xuất khung xương MediaPipe và chấm điểm cho 1 video."""
-    import cv2
-    import mediapipe as mp
-
+    """Tách lần tập (auto) hoặc coi cả chuỗi là 1 lần tập (clip) rồi chấm điểm."""
     from assess_exercise import MIN_CLIP_SECONDS, evaluate_attempt
     from rehab_mtl.inference.attempt_detector import AutoAttemptDetector
-    from rehab_mtl.inference.recorder import SkeletonRecorder, usable_kinect_frame
+    from rehab_mtl.inference.recorder import SkeletonRecorder
 
     video_args = copy.copy(base_args)
     video_args.exercise = expected_exercise
@@ -240,25 +295,7 @@ def assess_single_video(
     if video_args.exercise_mode == "selected" and expected_exercise is None:
         video_args.exercise_mode = "verify"
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return [
-            {
-                "duration_seconds": 0.0,
-                "visible_ratio": 0.0,
-                "file_error": f"Không mở được file video: {video_path.name}",
-            }
-        ]
-
-    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-    orient_meta = int(cap.get(getattr(cv2, "CAP_PROP_ORIENTATION_META", -1)) or 0)
-    orient_auto = bool(cap.get(getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", -1)))
-    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0) else 30.0
-
     auto_mode = video_args.video_mode == "auto"
-    pose = mp.solutions.pose.Pose(model_complexity=1)
     recorder = SkeletonRecorder(video_args.min_visibility, video_args.camera_pitch)
     fallback_recorder = (
         SkeletonRecorder(video_args.min_visibility, video_args.camera_pitch)
@@ -276,7 +313,6 @@ def assess_single_video(
 
     state = "idle" if auto_mode else "recording"
     attempts: list[dict[str, Any]] = []
-    frame_index = 0
 
     def finish_attempt(skip_reason: str | None = None) -> None:
         if skip_reason:
@@ -291,51 +327,31 @@ def assess_single_video(
         attempts.append(attempt)
         recorder.reset()
 
-    try:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
+    for now, stored in zip(timestamps, frames):
+        now = float(now)
+        kinect_frame = stored if np.isfinite(stored).all() else None
+        if fallback_recorder is not None:
+            fallback_recorder.add_frame(now, kinect_frame)
+
+        if detector is not None:
+            was_recording = detector.state == "recording"
+            event = detector.update(now, kinect_frame)
+            if event == "start":
+                recorder.reset()
+                for frame_time, pre_frame in detector.consume_pre_roll():
+                    recorder.add_frame(frame_time, pre_frame)
+            elif was_recording:
+                recorder.add_frame(now, kinect_frame)
+            if event == "end":
+                finish_attempt()
+            elif event == "timeout":
+                finish_attempt("Chưa trở về tư thế ban đầu trước thời gian tối đa")
+        elif state == "recording":
+            recorder.add_frame(now, kinect_frame)
+            if recorder.duration >= video_args.max_seconds:
+                finish_attempt()
+                state = "done"
                 break
-            if not orient_auto and orient_meta in (90, 180, 270):
-                if orient_meta == 90:
-                    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-                elif orient_meta == 180:
-                    frame = cv2.rotate(frame, cv2.ROTATE_180)
-                elif orient_meta == 270:
-                    frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-            now = frame_index / fps
-            frame_index += 1
-            results: Any = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            kinect_frame = usable_kinect_frame(
-                results, video_args.min_visibility, video_args.camera_pitch
-            )
-            if fallback_recorder is not None:
-                fallback_recorder.add_frame(now, kinect_frame)
-
-            if detector is not None:
-                was_recording = detector.state == "recording"
-                event = detector.update(now, kinect_frame)
-                if event == "start":
-                    recorder.reset()
-                    for frame_time, stored_frame in detector.consume_pre_roll():
-                        recorder.add_frame(frame_time, stored_frame)
-                elif was_recording:
-                    recorder.add_frame(now, kinect_frame)
-                if event == "end":
-                    finish_attempt()
-                elif event == "timeout":
-                    finish_attempt("Chưa trở về tư thế ban đầu trước thời gian tối đa")
-            else:
-                if state == "recording":
-                    recorder.add_frame(now, kinect_frame)
-                    if recorder.duration >= video_args.max_seconds:
-                        finish_attempt()
-                        state = "done"
-                        break
-    finally:
-        cap.release()
-        pose.close()
 
     if detector is not None and detector.state == "recording" and len(recorder):
         finish_attempt()
@@ -354,6 +370,39 @@ def assess_single_video(
             }
         )
     return attempts
+
+
+def assess_single_video(
+    video_path: Path,
+    *,
+    expected_exercise: str | None,
+    model: Any,
+    descriptions: dict[str, Any],
+    base_args: argparse.Namespace,
+) -> list[dict[str, Any]]:
+    """Chạy trích xuất khung xương MediaPipe và chấm điểm cho 1 video."""
+    skeleton = extract_video_skeleton(
+        video_path,
+        min_visibility=base_args.min_visibility,
+        camera_pitch=base_args.camera_pitch,
+    )
+    if skeleton is None:
+        return [
+            {
+                "duration_seconds": 0.0,
+                "visible_ratio": 0.0,
+                "file_error": f"Không mở được file video: {video_path.name}",
+            }
+        ]
+    timestamps, frames = skeleton
+    return assess_skeleton_frames(
+        timestamps,
+        frames,
+        expected_exercise=expected_exercise,
+        model=model,
+        descriptions=descriptions,
+        base_args=base_args,
+    )
 
 
 def _format_head(head_predictions: dict[str, Any], task: str) -> str:
@@ -908,8 +957,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quality-weight",
         type=float,
-        default=0.3,
-        help="Tỉ trọng head quality KiMoRe trong điểm cuối (mặc định: 0.3, khớp assess_exercise.py)",
+        default=0.0,
+        help="Tỉ trọng head quality KiMoRe trong điểm cuối (mặc định: 0, khớp assess_exercise.py)",
+    )
+    parser.add_argument(
+        "--max-gap-seconds",
+        type=float,
+        default=1.0,
+        help="Khoảng mất khớp dài nhất được nội suy trong một lần tập (giây, khớp assess_exercise.py)",
+    )
+    parser.add_argument(
+        "--min-motion",
+        type=float,
+        default=0.40,
+        help="Biên độ cử động tối thiểu (chiều dài thân) trước khi phán 'Không có chuyển động'; 0 để tắt",
     )
     parser.add_argument(
         "--scoring-mode",
@@ -1078,6 +1139,8 @@ def run_batch(args: argparse.Namespace) -> int:
         "pass_score": args.pass_score if args.pass_score is not None else "auto_per_exercise",
         "min_error_confidence": args.min_error_confidence,
         "quality_weight": args.quality_weight,
+        "max_gap_seconds": args.max_gap_seconds,
+        "min_motion": args.min_motion,
     }
 
     md_content = render_markdown_report(metadata=metadata, summary=summary, rows=rows)

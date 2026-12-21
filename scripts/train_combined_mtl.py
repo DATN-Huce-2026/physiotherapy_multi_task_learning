@@ -548,6 +548,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_arg_parser().parse_args()
+    if not args.no_angles and args.input_dim != NUM_ANGLES:
+        raise SystemExit(
+            f"Lỗi: --input-dim {args.input_dim} nhưng bộ góc hiện tại có {NUM_ANGLES} góc. "
+            f"Các giá trị 12/13/14/15 là của bộ góc cũ: dùng chúng sẽ cắt bỏ các góc cuối "
+            f"(nâng tay, xoay vai). Bỏ tham số --input-dim hoặc đặt --input-dim {NUM_ANGLES}."
+        )
     if args.freeze_exercise_backbone and args.init_checkpoint is None:
         raise SystemExit(
             "Lỗi: Cần truyền --init-checkpoint (ví dụ Model v12/best_model.pt) khi bật --freeze-exercise-backbone."

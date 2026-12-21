@@ -33,24 +33,15 @@ KIMORE = "/content/drive/MyDrive/DATN/KIMORE"
 
 Nếu zip được giải nén lồng một cấp (`KERAAL/KERAAL/group1A`...), script train tự nhận ra.
 
-## 3. Dựng lại nhãn SFE (bắt buộc)
+## 3. Nhãn SFE (đã có sẵn trong repo)
+
+Ba file trong `data/IntelliRehabDS/` đã được tạo bằng luật nhãn mới và kiểm tra trên dữ liệu thật. Tập train có Correct 161, Error1 13, Error2 4, Error3 12; 4 mẫu sai không rõ loại lỗi chỉ được giữ nhãn SAI. **Không cần chạy lại.**
+
+Chỉ chạy lại khi đổi luật nhãn trong `scripts/IntelliRehabDS/build_intelli_rehab_manifest.py`:
 
 ```python
 !python scripts/IntelliRehabDS/build_intelli_rehab_manifest.py --irds-root "$IRDS"
 ```
-
-Lệnh này ghi đè 3 file trong `data/IntelliRehabDS/`. Kiểm tra phân bố nhãn mới:
-
-```python
-import pandas as pd
-t = pd.read_csv("data/IntelliRehabDS/intelli_rehab_targets_preview.csv")
-s = pd.read_csv("data/IntelliRehabDS/intelli_rehab_subject_split_preview.csv")
-t = t.merge(s[["sample_id", "split"]], on="sample_id", how="left")
-print(pd.crosstab(t["split"], t["exercise_error_class_target"]))
-print(pd.crosstab(t["exercise_error_class_target"], t["global_evaluation_target"]))
-```
-
-Gửi lại bảng này. Nếu một lớp lỗi có dưới ~5 mẫu ở tập train, các ngưỡng cần chỉnh trước khi train tiếp.
 
 ## 4. (Nên làm) Thêm khung xương MediaPipe của KERAAL
 
@@ -69,7 +60,7 @@ Nếu chưa có, cài thêm thư viện rồi trích (chạy lâu):
 !python scripts/train_combined_mtl.py \
     --keraal-root "$KERAAL" --irds-root "$IRDS" --kimore-root "$KIMORE" \
     --keraal-skeleton-source kinect_and_mediapipe \
-    --output-dir "artifacts/Model v21" \
+    --output-dir "artifacts/Model v22" \
     --device cuda
 ```
 
@@ -81,24 +72,24 @@ Lưu kết quả về Drive để không mất khi Colab ngắt:
 
 ```python
 !mkdir -p "/content/drive/MyDrive/DATN/models"
-!cp -r "artifacts/Model v21" "/content/drive/MyDrive/DATN/models/"
-!cp data/IntelliRehabDS/*.csv "/content/drive/MyDrive/DATN/models/Model v21/"
+!cp -r "artifacts/Model v22" "/content/drive/MyDrive/DATN/models/"
+!cp data/IntelliRehabDS/*.csv "/content/drive/MyDrive/DATN/models/Model v22/"
 ```
 
 ## 6. Đánh giá trên video test (chạy ở máy local)
 
-Chép `best_model.pt`, `training_history.json` và `test_evaluation.json` về `artifacts/Model v21/`, rồi chạy:
+Chép `best_model.pt`, `training_history.json` và `test_evaluation.json` về `artifacts/Model v22/`, rồi chạy:
 
 ```bash
-python scripts/evaluate_labeled_videos.py --model "artifacts/Model v21" --video-dir "<thư mục Video test bài tập>"
+python scripts/evaluate_labeled_videos.py --model "artifacts/Model v22" --video-dir "<thư mục Video test bài tập>"
 ```
 
 Script đoán nhãn từ tên file. Để sửa nhãn, ghi file mẫu bằng `--write-labels-template labels.csv`, sửa cột `label` (`Correct`, `Error1`, `Error2`, `Error3`, `Other`, `Error`, `?` = bỏ qua), đặt file vào thư mục video (hoặc truyền `--labels`). Khung xương MediaPipe được cache trong `outputs/skeleton_cache`, nên lần chạy sau rất nhanh.
 
-Mốc của Model v20 trên 38 video có nhãn (ELK/RTK/SFE): phán đúng 17/38 (45%). Con số này thấp hơn cả cách "luôn phán SAI" (55%).
+Mốc trên 38 video có nhãn (ELK/RTK/SFE): Model v20 phán đúng 17/38 (45%), thấp hơn cả cách "luôn phán SAI" (55%). Model v21 (train nhầm `--input-dim 14` và nhãn SFE cũ bị lệch) đạt 19/38.
 
-| Bài | Phán đúng |
-|---|---|
-| ELK | 5/15 |
-| RTK | 6/13 |
-| SFE | 6/10 |
+| Bài | v20 phán đúng | v21 phán đúng |
+|---|---|---|
+| ELK | 5/15 | 8/15 |
+| RTK | 6/13 | 5/13 |
+| SFE | 6/10 | 6/10 |

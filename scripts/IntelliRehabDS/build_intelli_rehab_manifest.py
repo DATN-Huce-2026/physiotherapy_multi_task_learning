@@ -157,10 +157,32 @@ L_ARM = ANGLE_INDEX["left_arm_elevation"]
 R_ARM = ANGLE_INDEX["right_arm_elevation"]
 LEAN = ANGLE_INDEX["trunk_sagittal_lean"]
 TRUNK = ANGLE_INDEX["trunk_tilt"]
-# Ngưỡng theo tỉ lệ biên độ nâng tay của người khỏe tập đúng (thay các ngưỡng tuyệt đối 26/28/114 độ
-# trước đây, vốn được chỉnh trên góc vai SpineShoulder-Shoulder-Elbow không đo được nâng tay ra trước).
-STOPPED_EARLY_ROM_FRACTION = 0.45
-LOW_PEAK_FRACTION = 0.80
+LATERAL = ANGLE_INDEX["trunk_lateral_tilt"]
+# Một "đơn vị lệch" = SFE_DEVIATION_SDS độ lệch chuẩn của người khỏe tập đúng. Đo các lỗi bằng cùng
+# một thang để so được với nhau (trước đây Error1 dùng z-score còn Error3 dùng độ/12, nên Error1 lấn át).
+SFE_DEVIATION_SDS = 3.0
+# Lỗi cụ thể (Error2 thân, Error3 tay/khuỷu) được ưu tiên khi lệch >= 1 đơn vị; tay thấp thường là hệ
+# quả đi kèm. Dưới 0.5 đơn vị ở mọi lỗi thì không đủ căn cứ đoán loại lỗi: chỉ giữ nhãn SAI.
+SFE_CLEAR_ERROR = 1.0
+SFE_WEAK_ERROR = 0.5
+# Tay chỉ lên dưới 40% đỉnh của người khỏe: dừng sớm (Incomplete).
+SFE_STOPPED_EARLY_PEAK_FRACTION = 0.40
+# Chỉ xét khuỷu tay gập khi tay đã lên quá ngang vai.
+SFE_ELBOW_MIN_PEAK_DEG = 80.0
+
+
+def _sfe_metrics(s: dict[str, Any]) -> dict[str, float]:
+    """Per-repetition summary used by the SFE pseudo-labels (degrees)."""
+    peak, rom, low = s["peak_deg"], s["rom_deg"], s["min_deg"]
+    return {
+        "arm_peak": 0.5 * float(peak[L_ARM] + peak[R_ARM]),
+        "arm_rom": 0.5 * float(rom[L_ARM] + rom[R_ARM]),
+        "arm_asym": float(max(abs(peak[L_ARM] - peak[R_ARM]), abs(rom[L_ARM] - rom[R_ARM]))),
+        "elbow_peak": float(min(peak[L_ELBOW], peak[R_ELBOW])),
+        "lean_min": float(low[LEAN]),
+        "trunk_rom": float(rom[TRUNK]),
+        "lateral_rom": float(rom[LATERAL]),
+    }
 
 
 def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
@@ -176,16 +198,16 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
        - `global_evaluation = 'Correct'`, `exercise_error_class = 'Correct'`, `error_type = 'none'`
        - `severity` and `body_part` are masked out (`mask = false`, `not_applicable`) matching KERAAL
        - `quality` score in [0.80, 0.98] based on closeness to Healthy reference ROM and trunk stability.
-    3. For `Incorrect` (`correct_label != '1'`) samples of `SFE` (Bilateral Shoulder Forward Elevation):
-       - Separates 3 clinically distinct failure modes:
-         * `Error1` (`BothArms`): Insufficient bilateral shoulder elevation / truncated ROM
-           (`corr == '3'`, mean arm-elevation ROM < 45% of the healthy reference, or peak elevation
-           < 80% of the healthy reference without trunk/asymmetry override).
-         * `Error2` (`Spine`): Back arching (`trunk_sagittal_lean` drop) or excessive trunk lean/tilt
-           compensation (`trunk_tilt` peak >= 16.5 deg or excursion >= 10.0 deg).
-         * `Error3` (`BothArms`): Asymmetric left-right arm elevation (`|peak_L - peak_R|` or
-           `|rom_L - rom_R| >= 18 deg`) or failure to extend elbows straight during overhead lift
-           (`el_max < 145 deg` when arms are actively raised).
+    3. For `Incorrect` (`correct_label != '1'`) samples of `SFE` (Bilateral Shoulder Forward Elevation),
+       every measure is scored in "deviation units" (SFE_DEVIATION_SDS healthy standard deviations):
+         * `Error1` (`BothArms`): both arms short of the healthy peak elevation.
+         * `Error2` (`Spine`): trunk tilt / lateral tilt excursion or backward lean beyond healthy.
+         * `Error3` (`BothArms`): left-right arm asymmetry, or bent elbows once the arms are above
+           shoulder level.
+       Rules, in order: arms below 40% of the healthy peak (or `corr == '3'`) -> Error1 Incomplete;
+       Error2/Error3 >= 1 unit -> the larger of the two; Error1 >= 1 unit -> Error1; otherwise the
+       largest score if >= 0.5 unit (SmallError); otherwise the error type is unknown and only the
+       Incorrect verdict is kept (error-type, severity and body-part masks are false).
     """
     valid_samples = [
         s
@@ -212,7 +234,10 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
         c_roms = np.stack([s["rom_deg"] for s in ref_pool], axis=0)
         c_peaks = np.stack([s["peak_deg"] for s in ref_pool], axis=0)
         c_mins = np.stack([s["min_deg"] for s in ref_pool], axis=0)
+        metrics = [_sfe_metrics(s) for s in ref_pool]
         baselines[ex] = {
+            "metric_mean": {k: float(np.mean([m[k] for m in metrics])) for k in metrics[0]},
+            "metric_std": {k: max(float(np.std([m[k] for m in metrics])), 1.0) for k in metrics[0]},
             "rom_mean": c_roms.mean(axis=0),
             "rom_std": np.maximum(c_roms.std(axis=0), 1.0),
             "peak_mean": c_peaks.mean(axis=0),
@@ -276,105 +301,79 @@ def apply_method2_biomechanical_targets(samples: list[dict[str, Any]]) -> None:
             continue
 
         # Specialized biomechanical error diagnosis for SFE (Bilateral Shoulder Forward Elevation)
-        mean_arm_rom = 0.5 * float(rom[L_ARM] + rom[R_ARM])
-        max_arm_peak = float(max(peak[L_ARM], peak[R_ARM]))
-        peak_asym = float(abs(peak[L_ARM] - peak[R_ARM]))
-        rom_asym = float(abs(rom[L_ARM] - rom[R_ARM]))
-        healthy_arm_rom = 0.5 * float(b["rom_mean"][L_ARM] + b["rom_mean"][R_ARM])
-        healthy_arm_peak = 0.5 * float(b["peak_mean"][L_ARM] + b["peak_mean"][R_ARM])
-        stopped_early_rom = STOPPED_EARLY_ROM_FRACTION * healthy_arm_rom
-        arms_raised = mean_arm_rom >= stopped_early_rom
+        x = _sfe_metrics(s)
+        ref_mean, ref_std = b["metric_mean"], b["metric_std"]
 
-        # 1. Error1: Bilateral / primary shoulder elevation ROM deficit
-        z_rom_mean = 0.5 * float(
-            (b["rom_mean"][L_ARM] - rom[L_ARM]) / b["rom_std"][L_ARM]
-            + (b["rom_mean"][R_ARM] - rom[R_ARM]) / b["rom_std"][R_ARM]
-        )
-        # Trung bình 2 tay: Error1 là cả hai tay thiếu biên độ; một tay thấp hơn tay kia là Error3.
-        z_peak_deficit = 0.5 * float(
-            (b["peak_mean"][L_ARM] - peak[L_ARM]) / b["peak_std"][L_ARM]
-            + (b["peak_mean"][R_ARM] - peak[R_ARM]) / b["peak_std"][R_ARM]
-        )
-        z_err1 = max(z_rom_mean * 1.25, z_peak_deficit)
-        if corr == "3" or not arms_raised:
-            # Repetition stopped early before overhead phase (elbow bend at waist is secondary)
-            shortfall = (stopped_early_rom - min(mean_arm_rom, stopped_early_rom)) / max(stopped_early_rom, 1.0)
-            z_err1 = max(z_err1, 2.40 + 2.6 * shortfall)
-        elif (
-            max_arm_peak < LOW_PEAK_FRACTION * healthy_arm_peak
-            and peak_asym < 15.0
-            and rom[TRUNK] < 9.5
-        ):
-            z_err1 = max(z_err1, 1.80)
+        def deviation(key: str, direction: float) -> float:
+            return direction * (x[key] - ref_mean[key]) / (SFE_DEVIATION_SDS * ref_std[key])
 
-        # 2. Error2: Back arching (trunk leaning backward) or trunk tilt postural compensation
-        z_trunk = float(
-            max(
-                (rom[TRUNK] - b["rom_mean"][TRUNK]) / b["rom_std"][TRUNK],
-                (peak[TRUNK] - b["peak_mean"][TRUNK]) / b["peak_std"][TRUNK],
-                (b["min_mean"][LEAN] - min_deg[LEAN]) / b["min_std"][LEAN],
-            )
-        )
-
-        # 3. Error3: Asymmetric arm elevation or bent elbows during overhead elevation
-        asym_score = max(peak_asym / 12.0, rom_asym / 13.0)
-        if arms_raised:
-            min_el_peak = float(min(peak[L_ELBOW], peak[R_ELBOW]))
-            elbow_deficit_score = max(0.0, (152.0 - min_el_peak) / 14.0)
-        else:
-            elbow_deficit_score = 0.0
-        z_err3 = float(max(asym_score, elbow_deficit_score))
-
-        # Prevent mild wheelchair resting tilt from masking clear severe elbow flexion (>= 45 deg bend)
-        if arms_raised and float(max(peak[L_ELBOW], peak[R_ELBOW])) < 118.0:
-            z_err3 = max(z_err3, z_trunk + 0.35)
-
-        error_scores = {
-            "Error1": float(z_err1),
-            "Error2": float(z_trunk),
-            "Error3": float(z_err3),
+        scores = {
+            "Error1": deviation("arm_peak", -1.0),
+            "Error2": max(
+                deviation("trunk_rom", 1.0),
+                deviation("lateral_rom", 1.0),
+                deviation("lean_min", -1.0),
+            ),
+            "Error3": max(
+                deviation("arm_asym", 1.0),
+                deviation("elbow_peak", -1.0) if x["arm_peak"] >= SFE_ELBOW_MIN_PEAK_DEG else 0.0,
+            ),
         }
-        error_type = max(error_scores, key=lambda k: error_scores[k])
-        z_max = float(max(error_scores[error_type], 0.5))
+        stopped_early = corr == "3" or x["arm_peak"] < SFE_STOPPED_EARLY_PEAK_FRACTION * ref_mean["arm_peak"]
+        specific = max(("Error2", "Error3"), key=lambda k: scores[k])
 
-        if error_type == "Error1" and (not arms_raised or z_err1 > 1.85 or corr == "3"):
-            global_eval = "Incomplete"
+        error_type: str | None
+        if stopped_early:
+            error_type = "Error1"
+        elif scores[specific] >= SFE_CLEAR_ERROR:
+            error_type = specific
+        elif scores["Error1"] >= SFE_CLEAR_ERROR:
+            error_type = "Error1"
         else:
-            global_eval = "Incorrect"
+            strongest = max(scores, key=lambda k: scores[k])
+            error_type = strongest if scores[strongest] >= SFE_WEAK_ERROR else None
 
-        if global_eval == "Incomplete" or z_max >= 2.45:
+        score = max(scores[error_type], 0.0) if error_type else 0.0
+        global_eval = "Incomplete" if stopped_early else "Incorrect"
+        if error_type is None:
+            severity = ""
+            quality = 0.62
+        elif stopped_early or score >= 1.5:
             severity = "LargeError"
-            quality = float(np.clip(0.48 - 0.06 * (z_max - 2.2), 0.22, 0.48))
+            quality = float(np.clip(0.48 - 0.12 * (score - 1.5), 0.22, 0.48))
         else:
             severity = "SmallError"
-            quality = float(np.clip(0.72 - 0.10 * max(0.0, z_max - 0.8), 0.52, 0.72))
-
-        body_part = "Spine" if error_type == "Error2" else "BothArms"
+            quality = float(np.clip(0.72 - 0.20 * (score - 0.5), 0.52, 0.72))
+        body_part = "Spine" if error_type == "Error2" else ("BothArms" if error_type else "")
+        type_mask = "true" if error_type else "false"
 
         s["quality_score_normalized"] = quality
         s["derived_targets"] = {
             "exercise_target": ex,
             "exercise_mask": "true",
             "exercise_resolution": "gesture_filename_code",
-            "exercise_error_class_target": error_type,
-            "exercise_error_class_mask": "true",
-            "exercise_error_class_resolution": "sfe_angle_deviation",
+            "exercise_error_class_target": error_type or "",
+            "exercise_error_class_mask": type_mask,
+            "exercise_error_class_resolution": "sfe_angle_deviation" if error_type else "sfe_error_type_unknown",
             "global_evaluation_target": global_eval,
             "global_evaluation_mask": "true",
             "global_evaluation_resolution": "sfe_angle_deviation",
-            "error_type_target": error_type,
-            "error_type_mask": "true",
-            "error_type_resolution": "sfe_angle_deviation",
+            "error_type_target": error_type or "",
+            "error_type_mask": type_mask,
+            "error_type_resolution": "sfe_angle_deviation" if error_type else "sfe_error_type_unknown",
             "severity_target": severity,
-            "severity_mask": "true",
-            "severity_resolution": "sfe_zscore_threshold",
+            "severity_mask": type_mask,
+            "severity_resolution": "sfe_deviation_units",
             "body_part_target": body_part,
-            "body_part_mask": "true",
+            "body_part_mask": type_mask,
             "body_part_resolution": "sfe_anatomical_rule",
             "quality_target": f"{quality:.4f}",
             "quality_mask": "true",
             "quality_resolution": "sfe_healthy_reference_quality",
         }
+
+
+DOMINANT_ERROR_SUBJECT_FRACTION = 0.35
 
 
 def split_subjects_stratified(
@@ -453,12 +452,22 @@ def split_subjects_stratified(
         total_err = max(1, sum(total_err_by_cls.values()))
         target_ratios = {"train": train_ratio, "validation": val_ratio, "test": test_ratio}
 
+        # Người có quá nhiều clip lỗi (IntelliRehabDS: một người khỏe diễn ~half số lỗi SFE) luôn vào
+        # train; nếu không, yêu cầu "val/test đủ 3 loại lỗi" sẽ đẩy người đó ra test và train thiếu lỗi.
+        pinned = [
+            sid
+            for sid in error_subjects
+            if sum(sub_err_counts[sid].values()) > DOMINANT_ERROR_SUBJECT_FRACTION * total_err
+        ]
+        n_train = max(n_train, len(pinned))
+        candidate_list = [sid for sid in error_subjects if sid not in pinned]
+
         best_perm: list[str] | None = None
         best_cost = float("inf")
-        candidate_list = list(error_subjects)
         for _ in range(512):
-            perm = list(candidate_list)
-            rng.shuffle(perm)
+            rest = list(candidate_list)
+            rng.shuffle(rest)
+            perm = pinned + rest
             splits = {
                 "train": perm[:n_train],
                 "validation": perm[n_train : n_train + n_val],

@@ -27,6 +27,28 @@ TASK_MAPPINGS = {
 }
 
 
+class ConvTemporalEncoder(nn.Module):
+    """Three Conv1d layers over time: [batch, time, in_size] -> [batch, time / 4, out_size]."""
+
+    def __init__(self, in_size: int, out_size: int, dropout: float) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv1d(in_size, out_size, kernel_size=5, padding=2),
+            nn.BatchNorm1d(out_size),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(out_size, out_size, kernel_size=5, padding=2, stride=2),
+            nn.BatchNorm1d(out_size),
+            nn.GELU(),
+            nn.Conv1d(out_size, out_size, kernel_size=5, padding=2, stride=2),
+            nn.BatchNorm1d(out_size),
+            nn.GELU(),
+        )
+
+    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        return self.layers(frames.transpose(1, 2)).transpose(1, 2)
+
+
 class KeraalSharedBackbone(nn.Module):
     """Predict clip-level labels from a Kinect XYZ sequence.
 
@@ -55,8 +77,12 @@ class KeraalSharedBackbone(nn.Module):
         use_error_branch: bool = False,
         error_hidden_size: int = 48,
         freeze_exercise_backbone: bool = False,
+        temporal_encoder: str = "gru",
     ) -> None:
         super().__init__()
+        if temporal_encoder not in ("gru", "conv"):
+            raise ValueError(f"temporal_encoder must be 'gru' or 'conv', got {temporal_encoder!r}")
+        self.temporal_encoder = temporal_encoder
         # [CHỈNH SỬA]: Xác định kích thước frame đầu vào: 12 (góc) hoặc 25*3=75 (tọa độ cũ)
         if num_joints is not None and coordinates_per_joint is not None:
             self.input_dim = num_joints * coordinates_per_joint
@@ -87,13 +113,22 @@ class KeraalSharedBackbone(nn.Module):
             nn.Dropout(dropout),
         )
 
-        self.shared_temporal_backbone = nn.GRU(
-            input_size=frame_embedding_size,
-            hidden_size=recurrent_hidden_size,
-            num_layers=1,
-            batch_first=True,
-            bidirectional=True,
-        )
+        is_conv = self.temporal_encoder == "conv"
+        if is_conv:
+            # Chuẩn hóa đầu vào theo thống kê tập train; lưu trong checkpoint
+            self.register_buffer("input_mean", torch.zeros(self.input_dim))
+            self.register_buffer("input_std", torch.ones(self.input_dim))
+            self.shared_temporal_backbone: nn.Module = ConvTemporalEncoder(
+                frame_embedding_size, recurrent_hidden_size * 2, dropout
+            )
+        else:
+            self.shared_temporal_backbone = nn.GRU(
+                input_size=frame_embedding_size,
+                hidden_size=recurrent_hidden_size,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=True,
+            )
 
         self.feature_dropout = nn.Dropout(dropout)
 
@@ -101,20 +136,26 @@ class KeraalSharedBackbone(nn.Module):
         if self.use_error_branch:
             # Nhánh trích xuất chuỗi thời gian chuyên biệt cho đánh giá lỗi & biên độ đỉnh (Mean + Max Pooling)
             self.error_frame_encoder = nn.Sequential(
-                nn.Linear(self.input_dim, error_hidden_size),
+                # Nhánh conv nhận thêm độ lệch của từng góc so với đầu lần tập
+                nn.Linear(self.input_dim * (2 if is_conv else 1), error_hidden_size),
                 nn.LayerNorm(error_hidden_size),
                 nn.GELU(),
                 nn.Dropout(dropout),
             )
-            self.error_temporal_backbone = nn.GRU(
-                input_size=error_hidden_size,
-                hidden_size=error_hidden_size,
-                num_layers=1,
-                batch_first=True,
-                bidirectional=True,
-            )
+            if is_conv:
+                self.error_temporal_backbone: nn.Module = ConvTemporalEncoder(
+                    error_hidden_size, error_hidden_size * 2, dropout
+                )
+            else:
+                self.error_temporal_backbone = nn.GRU(
+                    input_size=error_hidden_size,
+                    hidden_size=error_hidden_size,
+                    num_layers=1,
+                    batch_first=True,
+                    bidirectional=True,
+                )
             self.error_proj = nn.Sequential(
-                nn.Linear(error_hidden_size * 4, conditioned_hidden_size),
+                nn.Linear(error_hidden_size * (6 if is_conv else 4), conditioned_hidden_size),
                 nn.LayerNorm(conditioned_hidden_size),
                 nn.GELU(),
                 nn.Dropout(dropout),
@@ -231,12 +272,29 @@ class KeraalSharedBackbone(nn.Module):
             raise ValueError("a sequence length cannot exceed the padded time size")
         return raw_frames, lengths_cpu, batch_size, padded_time
 
+    def set_input_statistics(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        """Set the input standardization used by the ``conv`` encoder."""
+        if self.temporal_encoder != "conv":
+            raise RuntimeError("input statistics are only used when temporal_encoder='conv'")
+        self.input_mean.copy_(mean)
+        self.input_std.copy_(std)
+
+    def _standardized_frames(self, xyz: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        raw_frames, lengths_cpu, _, padded_time = self._validate_sequence(xyz, lengths)
+        if bool((lengths_cpu != padded_time).any()):
+            raise ValueError("temporal_encoder='conv' needs sequences of one fixed length (no padding)")
+        return (raw_frames - self.input_mean) / self.input_std
+
     def encode_features(
         self,
         xyz: torch.Tensor,
         lengths: torch.Tensor,
     ) -> torch.Tensor:
         """Encode sequence frames into pooled shared temporal features [batch, 2 * hidden_size]."""
+        if self.temporal_encoder == "conv":
+            frames = self._standardized_frames(xyz, lengths)
+            encoded = self.shared_temporal_backbone(self.frame_encoder(frames))
+            return self.feature_dropout(encoded.mean(dim=1))
         raw_frames, lengths_cpu, _, padded_time = self._validate_sequence(xyz, lengths)
         frame_features = self.frame_encoder(raw_frames)
 
@@ -275,6 +333,14 @@ class KeraalSharedBackbone(nn.Module):
         """Encode sequence frames via dedicated error BiGRU with Masked Mean + Max Pooling."""
         if not self.use_error_branch:
             raise RuntimeError("encode_error_features called when use_error_branch=False")
+        if self.temporal_encoder == "conv":
+            frames = self._standardized_frames(xyz, lengths)
+            change = frames - frames[:, :5].mean(dim=1, keepdim=True)
+            encoded = self.error_temporal_backbone(
+                self.error_frame_encoder(torch.cat((frames, change), dim=-1))
+            )
+            pooled = (encoded.mean(dim=1), encoded.amax(dim=1), encoded.amin(dim=1))
+            return self.error_proj(torch.cat(pooled, dim=-1))
         raw_frames, lengths_cpu, _, padded_time = self._validate_sequence(xyz, lengths)
         err_frames = self.error_frame_encoder(raw_frames)
         packed = pack_padded_sequence(

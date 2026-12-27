@@ -10,7 +10,6 @@ from typing import Any
 
 from rehab_mtl.datasets.keraal import (
     JOINT_COUNT,
-    JOINT_NAMES,
     offset_to_initial_spine_base,
 )
 

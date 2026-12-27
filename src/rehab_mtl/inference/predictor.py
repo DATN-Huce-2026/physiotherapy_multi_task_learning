@@ -74,6 +74,7 @@ def load_model(
         conditioned_hidden_size=conditioned_hidden_size,
         use_error_branch=use_error_branch,
         error_hidden_size=error_hidden_size,
+        temporal_encoder="conv" if "input_mean" in state else "gru",
     )
     model.load_state_dict(state)
     model.eval()

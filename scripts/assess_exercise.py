@@ -28,8 +28,6 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from rehab_mtl.inference.assessment import (  # noqa: E402
     DEFAULT_CONDITIONED_WRONG_EXERCISE_CONFIDENCE,
     DEFAULT_MIN_ERROR_CONFIDENCE,
-    DEFAULT_PASS_SCORE,
-    LEGACY_8_EXERCISE_LABELS,
     TASK_LABELS,
     apply_motionless_guard,
     assess,

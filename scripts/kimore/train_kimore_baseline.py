@@ -6,11 +6,9 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import math
 import sys
 from collections.abc import Sized
 from pathlib import Path
-from typing import Any
 
 import torch
 
